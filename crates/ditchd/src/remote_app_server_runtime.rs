@@ -10,6 +10,19 @@ fn start_app_server_session(
     prompt: String,
     execution_profile: AgentExecutionProfile,
 ) -> ServerResponse {
+    start_app_server_session_with_options(state, project_id, project_name, project_root, resume_thread, prompt, execution_profile, Default::default())
+}
+
+fn start_app_server_session_with_options(
+    state: Arc<Mutex<RuntimeState>>,
+    project_id: ProjectId,
+    project_name: String,
+    project_root: String,
+    resume_thread: Option<String>,
+    prompt: String,
+    execution_profile: AgentExecutionProfile,
+    turn_options: ditch_core::tool_integrations::TurnOptions,
+) -> ServerResponse {
     start_remote_app_server_session_linked(
         state,
         project_id,
@@ -19,6 +32,7 @@ fn start_app_server_session(
         prompt,
         execution_profile,
         None,
+        turn_options,
     )
 }
 
@@ -32,6 +46,7 @@ fn start_remote_app_server_session_linked(
     prompt: String,
     execution_profile: AgentExecutionProfile,
     binding: Option<(TaskId, AgentId)>,
+    turn_options: ditch_core::tool_integrations::TurnOptions,
 ) -> ServerResponse {
     let project = {
         let state = state
@@ -70,6 +85,23 @@ fn start_remote_app_server_session_linked(
     {
         return protocol_error("codex_thread_project_mismatch", message);
     }
+    if let Some(thread_id) = resume_thread.as_deref() {
+        let guard = state.lock().unwrap();
+        let saved = guard
+            .agents
+            .values()
+            .find(|r| r.run.native_session_id.as_deref() == Some(thread_id));
+        let expected = saved.and_then(|r| r.run.execution_profile.inference_endpoint_id);
+        if let Err(message) =
+            validate_inference_binding(expected, execution_profile.inference_endpoint_id)
+        {
+            return protocol_error("inference_endpoint_mismatch", message);
+        }
+    }
+    let inference_provider = match resolve_ollama_profile(&state, &execution_profile) {
+        Ok(p) => p,
+        Err(message) => return protocol_error("inference_endpoint_unavailable", message),
+    };
     if let Err(error) = ensure_project_metadata(&project) {
         return protocol_error("project_metadata_failed", error.to_string());
     }
@@ -103,6 +135,15 @@ fn start_remote_app_server_session_linked(
         pane_id: None,
         native_session_id: resume_thread.clone(),
         codex_title: None,
+        provisional_title: execution_profile.inference_endpoint_id.and_then(|_| {
+            ditch_core::normalize_session_title(
+                &prompt
+                    .split_whitespace()
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        }),
         naming_failed: false,
         user_title: None,
         origin_codex_home: state
@@ -128,6 +169,7 @@ fn start_remote_app_server_session_linked(
     if let Some(previous) = &previous {
         run.started_at = previous.run.started_at;
         run.codex_title = previous.run.codex_title.clone();
+        run.provisional_title = previous.run.provisional_title.clone();
         run.naming_failed = previous.run.naming_failed;
         run.user_title = previous.run.user_title.clone();
     }
@@ -164,8 +206,18 @@ fn start_remote_app_server_session_linked(
     let (event_tx, event_rx) = mpsc::channel();
     let restricted = edition::restricted_agent(&state.lock().unwrap(), run.id);
     let protected_roots = {let s=state.lock().unwrap();let mut roots=vec![s.paths.data_dir.clone()];if let Some(home)=s.codex_home.clone().or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".codex"))){roots.push(home);}roots};
+    let run_id = uuid::Uuid::new_v4();
+    let desktop_setup = match tool_integrations::prepare(&state, run.id, run_id, &execution_profile, turn_options,
+        if binding.is_some() || restricted { ditch_core::tool_integrations::InvocationPurpose::Worker } else { ditch_core::tool_integrations::InvocationPurpose::User }) {
+        Ok(setup) => setup,
+        Err(reason) => return persist_launch_failure(&state, project, run, user_message,
+            format!("Ditch desktop setup failed: {reason}. No model turn was started.")),
+    };
+    let desktop = desktop_setup.lease();
     let spawned = match codex_app_server::spawn_turn(
         codex_app_server::Launch {
+            desktop_setup: Some(&desktop_setup),
+            inference_provider: inference_provider.as_ref(),
             restricted,
             protected_roots,
             remote,
@@ -184,6 +236,7 @@ fn start_remote_app_server_session_linked(
     ) {
         Ok(spawned) => spawned,
         Err(error) => {
+            if let Some(desktop) = &desktop { desktop.drain(); }
             return persist_launch_failure(
                 &state,
                 project,
@@ -198,7 +251,6 @@ fn start_remote_app_server_session_linked(
         .lock()
         .expect("child lock should not be poisoned")
         .id() as i32;
-    let run_id = uuid::Uuid::new_v4();
     run.state = AgentState::Working;
     run.can_stop = true;
     run.updated_at = Utc::now();
@@ -272,6 +324,16 @@ fn prompt_app_server_agent(
     prompt: String,
     execution_profile: AgentExecutionProfile,
 ) -> ServerResponse {
+    prompt_app_server_agent_with_options(state, agent_id, prompt, execution_profile, Default::default())
+}
+
+fn prompt_app_server_agent_with_options(
+    state: Arc<Mutex<RuntimeState>>,
+    agent_id: AgentId,
+    prompt: String,
+    execution_profile: AgentExecutionProfile,
+    turn_options: ditch_core::tool_integrations::TurnOptions,
+) -> ServerResponse {
     let mut execution_profile = execution_profile;
     {
         let guard = state.lock().unwrap();
@@ -317,6 +379,12 @@ fn prompt_app_server_agent(
         let Some(record) = state.agents.get(&agent_id) else {
             return protocol_error("agent_not_found", "agent session was not found");
         };
+        if let Err(message) = validate_inference_binding(
+            record.run.execution_profile.inference_endpoint_id,
+            execution_profile.inference_endpoint_id,
+        ) {
+            return protocol_error("inference_endpoint_mismatch", message);
+        }
         if state.children.contains_key(&agent_id) || state.remote_launching.contains(&agent_id) {
             return protocol_error("agent_busy", "agent session is already working");
         }
@@ -348,6 +416,10 @@ fn prompt_app_server_agent(
     let _reservation = RemoteLaunchReservation {
         state: state.clone(),
         agent_id,
+    };
+    let inference_provider = match resolve_ollama_profile(&state, &execution_profile) {
+        Ok(p) => p,
+        Err(message) => return protocol_error("inference_endpoint_unavailable", message),
     };
     let remote = state.lock().unwrap().remote_runtime;
     execution_profile.transport = ditch_core::AgentTransport::AppServer;
@@ -382,8 +454,22 @@ fn prompt_app_server_agent(
     let (event_tx, event_rx) = mpsc::channel();
     let restricted = edition::restricted_agent(&state.lock().unwrap(), agent_id);
     let protected_roots = {let s=state.lock().unwrap();let mut roots=vec![s.paths.data_dir.clone()];if let Some(home)=s.codex_home.clone().or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".codex"))){roots.push(home);}roots};
+    let run_id = uuid::Uuid::new_v4();
+    let is_worker = state.lock().unwrap().agents.get(&agent_id).is_some_and(|a| a.run.task_id.is_some());
+    let desktop_setup = match tool_integrations::prepare(&state, agent_id, run_id, &execution_profile, turn_options,
+        if is_worker || restricted { ditch_core::tool_integrations::InvocationPurpose::Worker } else { ditch_core::tool_integrations::InvocationPurpose::User }) {
+        Ok(setup) => setup,
+        Err(reason) => {
+            let message = format!("Ditch desktop setup failed: {reason}. No model turn was started.");
+            record_terminal_failure(&state, agent_id, message.clone(), None);
+            return protocol_error("desktop_setup_failed", message);
+        }
+    };
+    let desktop = desktop_setup.lease();
     let spawned = match codex_app_server::spawn_turn(
         codex_app_server::Launch {
+            desktop_setup: Some(&desktop_setup),
+            inference_provider: inference_provider.as_ref(),
             restricted,
             protected_roots,
             remote,
@@ -402,6 +488,7 @@ fn prompt_app_server_agent(
     ) {
         Ok(spawned) => spawned,
         Err(error) => {
+            if let Some(desktop) = &desktop { desktop.drain(); }
             let message = format!("Failed to start Codex App Server: {error}");
             record_terminal_failure(&state, agent_id, message.clone(), None);
             return protocol_error("codex_start_failed", message);
@@ -418,7 +505,6 @@ fn prompt_app_server_agent(
         .lock()
         .expect("child lock should not be poisoned")
         .id() as i32;
-    let run_id = uuid::Uuid::new_v4();
     {
         let mut state = state
             .lock()
@@ -533,6 +619,7 @@ fn attach_remote_app_server_turn(
                 break;
             }
         }
+        tool_integrations::revoke_run(agent_id, run_id);
     });
 }
 
@@ -725,6 +812,7 @@ fn handle_remote_app_server_event(
             state.broadcast(ServerEvent::PermissionRequested(request));
         }
         codex_app_server::Event::TurnCompleted { status, error } => {
+            tool_integrations::revoke_run(agent_id, run_id);
             if let Some(error) = error {
                 record_terminal_failure(state, agent_id, error, Some(run_id));
             }

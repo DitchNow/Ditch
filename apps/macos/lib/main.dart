@@ -3,13 +3,14 @@ import 'data/project_clone_models.dart';
 import 'widgets/clone_project_dialog.dart';
 import 'widgets/github_mark.dart';
 import 'widgets/assistant_message_content.dart';
+import 'widgets/chat_link_scope.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
@@ -42,6 +43,12 @@ export 'data/runtime_transport.dart'
 export 'data/commercial_models.dart';
 export 'data/project_models.dart';
 export 'widgets/project_sidebar.dart';
+
+part 'ollama_ui.dart';
+part 'agent_model_picker.dart';
+part 'agent_composer.dart';
+part 'tool_integration_ui.dart';
+part 'conversation_scroll.dart';
 
 const ditchDeploymentEnvironment = runtimeDeploymentEnvironment;
 const ditchRelayOrigin = String.fromEnvironment(
@@ -244,14 +251,22 @@ abstract interface class EditionWorkspaceProvider {
 }
 
 abstract interface class EditionBoardProvider {
-  Future<void> runBoardTasks(DitchRuntimeClient client, String requestId, List<Map<String, dynamic>> tasks);
+  Future<void> runBoardTasks(
+    DitchRuntimeClient client,
+    String requestId,
+    List<Map<String, dynamic>> tasks,
+  );
   Future<void> pauseBoardWork(DitchRuntimeClient client);
 }
 
-EditionSettingsSection githubIntegrationSettingsSection() => EditionSettingsSection(
-  id: 'github', icon: Icons.code, title: 'GitHub', subtitle: 'Repository issues and task imports',
-  dialogBuilder: (client) => GitHubSettingsDialog(request: client.request),
-);
+EditionSettingsSection githubIntegrationSettingsSection() =>
+    EditionSettingsSection(
+      id: 'github',
+      icon: Icons.code,
+      title: 'GitHub',
+      subtitle: 'Repository issues and task imports',
+      dialogBuilder: (client) => GitHubSettingsDialog(request: client.request),
+    );
 
 abstract interface class EditionSurface {
   const EditionSurface();
@@ -463,11 +478,23 @@ class AgentModelOption {
     required this.displayName,
     this.isDefault = false,
     this.contextWindowTokens,
+    this.endpointId,
+    this.endpointName,
+    this.availabilityError,
+    this.toolsDeclared,
   });
   final String id;
   final String displayName;
   final bool isDefault;
   final int? contextWindowTokens;
+  final String? endpointId;
+  final String? endpointName;
+  final String? availabilityError;
+  final bool? toolsDeclared;
+  String get selectionKey =>
+      endpointId == null ? 'openai:$id' : 'oss:$endpointId:$id';
+  String get selectionLabel =>
+      endpointName == null ? displayName : '$displayName · $endpointName';
 }
 
 class CodexInstallationOption {
@@ -524,6 +551,7 @@ class CodexReadinessReport {
   final String? diagnostics;
 
   bool get ready => path != null && compatible && authenticated;
+  bool get readyWithoutOpenAIAuth => path != null && compatible;
 }
 
 enum NotificationAuthorizationState {
@@ -582,12 +610,27 @@ class AgentExecutionSettings extends ChangeNotifier {
   bool edited = false;
   bool loadingModels = false;
   String? modelError;
+  String? ossError;
+  bool loadingOssModels = false;
+  String? inferenceEndpointId;
+  String? boundEndpointId;
+  bool providerBound = false;
+  List<AgentModelOption> ossModels = const [];
+  Iterable<AgentModelOption> get allModels => [...models, ...ossModels];
+  String? get selectionKey => model == null
+      ? null
+      : inferenceEndpointId == null
+      ? 'openai:$model'
+      : 'oss:$inferenceEndpointId:$model';
   List<Map<String, dynamic>> launchSkills = [];
   AgentApprovalPreset approval = AgentApprovalPreset.approveForMe;
 
   void syncProfile(Map? profile) {
     if (profile == null || edited) return;
     model = profile['model']?.toString();
+    inferenceEndpointId = profile['inference_endpoint_id']?.toString();
+    boundEndpointId = inferenceEndpointId;
+    providerBound = true;
     reasoningEffort = profile['reasoning_effort']?.toString();
     launchSkills = ((profile['skills'] as List?) ?? [])
         .map((s) => Map<String, dynamic>.from(s as Map))
@@ -621,6 +664,8 @@ class AgentExecutionSettings extends ChangeNotifier {
   List<AgentModelOption> models = const [];
 
   Map<String, dynamic> get protocolValue => {
+    if (inferenceEndpointId != null)
+      'inference_endpoint_id': inferenceEndpointId,
     'transport': 'AppServer',
     'skills': launchSkills,
     'model': model,
@@ -644,8 +689,51 @@ class AgentExecutionSettings extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool canSelect(AgentModelOption option) =>
+      !providerBound || option.endpointId == boundEndpointId;
+
+  void selectOption(AgentModelOption? option) {
+    if (providerBound && option?.endpointId != boundEndpointId) return;
+    inferenceEndpointId = option?.endpointId;
+    setModel(option?.id);
+  }
+
+  Future<void> loadOssModels(
+    DitchRuntimeClient client,
+    String projectId,
+  ) async {
+    if (loadingOssModels) return;
+    loadingOssModels = true;
+    ossError = null;
+    notifyListeners();
+    try {
+      final response = await client.ollamaRequest(projectId, 'List');
+      final endpoints = (response['Endpoints'] as List?) ?? const [];
+      ossModels = [
+        for (final endpoint in endpoints.whereType<Map>())
+          if (endpoint['enabled'] == true)
+            for (final id in (endpoint['models'] as List? ?? const []))
+              AgentModelOption(
+                id: id.toString(),
+                displayName: id.toString(),
+                endpointId: endpoint['id'].toString(),
+                endpointName: endpoint['display_name'].toString(),
+                availabilityError: endpoint['error']?.toString(),
+                toolsDeclared:
+                    (endpoint['model_status'] as Map?)?[id]?['tools_declared']
+                        as bool?,
+              ),
+      ];
+    } on Object catch (error) {
+      ossError = 'OSS models unavailable: $error';
+    } finally {
+      loadingOssModels = false;
+      notifyListeners();
+    }
+  }
+
   AgentModelOption? get selectedModel =>
-      models.where((item) => item.id == model).firstOrNull;
+      allModels.where((item) => item.selectionKey == selectionKey).firstOrNull;
 
   void setModels(List<AgentModelOption> value) {
     models = value;
@@ -661,15 +749,21 @@ class AgentSettingsScope extends InheritedWidget {
     super.key,
     required this.settings,
     required this.loadModels,
+    this.runtimeClient,
+    this.projectId,
     required super.child,
   });
   final AgentExecutionSettings settings;
   final Future<List<AgentModelOption>> Function()? loadModels;
+  final DitchRuntimeClient? runtimeClient;
+  final String? projectId;
   static AgentSettingsScope? of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<AgentSettingsScope>();
   @override
   bool updateShouldNotify(AgentSettingsScope oldWidget) =>
       settings != oldWidget.settings ||
+      projectId != oldWidget.projectId ||
+      runtimeClient != oldWidget.runtimeClient ||
       (loadModels == null) != (oldWidget.loadModels == null);
 }
 
@@ -700,6 +794,7 @@ class AgentSession {
     AgentExecutionSettings? executionSettings,
     this.codexThreadId,
     this.codexTitle,
+    this.provisionalTitle,
     this.namingFailed = false,
     this.userTitle,
     this.originCodexHome,
@@ -730,6 +825,7 @@ class AgentSession {
   AgentStatus status;
   String? codexThreadId;
   String? codexTitle;
+  String? provisionalTitle;
   bool namingFailed;
   String? userTitle;
   final String? originCodexHome;
@@ -751,8 +847,12 @@ class AgentSession {
   String streamingText = '';
   List<Map<String, dynamic>> attachedSkills;
 
-  String get displayName =>
-      sessionDisplayName(userTitle, codexTitle, namingFailed: namingFailed);
+  String get displayName => sessionDisplayName(
+    userTitle,
+    codexTitle,
+    namingFailed: namingFailed,
+    provisionalTitle: provisionalTitle,
+  );
 
   bool get hasCodexThread => codexThreadId != null;
 
@@ -787,6 +887,7 @@ void reconcileAgentSession(List<AgentSession> sessions, AgentSession incoming) {
   existing.codexThreadId = incoming.codexThreadId;
   existing.codexTitle = incoming.codexTitle;
   existing.namingFailed = incoming.namingFailed;
+  existing.provisionalTitle = incoming.provisionalTitle;
   existing.userTitle = incoming.userTitle;
   existing.currentPrompt = incoming.currentPrompt;
   existing.lastVisibleAction = incoming.lastVisibleAction;
@@ -938,11 +1039,14 @@ Set<String> unreadResultAttentionIdsForAgent({
 
 enum ChatMessageRole { user, assistant, system, tool }
 
+enum ChatMessageArrival { history, live }
+
 class AgentChatMessage {
   AgentChatMessage({
     required this.role,
     required this.text,
     required this.createdAt,
+    this.arrival = ChatMessageArrival.live,
     String? identity,
   }) : identity = identity ?? 'local-message-${_nextChatMessageIdentity++}';
 
@@ -950,6 +1054,8 @@ class AgentChatMessage {
   final ChatMessageRole role;
   final String text;
   final DateTime createdAt;
+  // UI provenance, independent of the persisted identity/content used to dedupe.
+  final ChatMessageArrival arrival;
 }
 
 int _nextChatMessageIdentity = 1;
@@ -1005,7 +1111,12 @@ class ConversationItem {
 List<ConversationItem> buildConversationItems(
   List<AgentChatMessage> messages, {
   required bool isWorking,
+  List<ConversationItem> previousItems = const [],
 }) {
+  final previousGroups = <String, String>{
+    for (final item in previousItems)
+      for (final tool in item.toolMessages) tool.identity: item.identity,
+  };
   final items = <ConversationItem>[];
   var segmentStart = 0;
   while (segmentStart < messages.length) {
@@ -1025,7 +1136,12 @@ List<ConversationItem> buildConversationItems(
         if (!emittedTools) {
           items.add(
             ConversationItem.toolGroup(
-              identity: 'tool-activity:${tools.first.identity}',
+              identity:
+                  tools
+                      .map((tool) => previousGroups[tool.identity])
+                      .nonNulls
+                      .firstOrNull ??
+                  'tool-activity:${tools.first.identity}',
               toolMessages: tools,
               isActiveToolGroup: isWorking && segmentEnd == messages.length,
             ),
@@ -1039,218 +1155,6 @@ List<ConversationItem> buildConversationItems(
     segmentStart = segmentEnd;
   }
   return items;
-}
-
-enum ConversationViewportMode { initializing, following, detached }
-
-class ConversationViewportController extends ChangeNotifier {
-  ConversationViewportController({ScrollController? scrollController})
-    : scrollController = scrollController ?? ScrollController();
-
-  static const nearLatestThreshold = 72.0;
-  static const _arrivalDuration = Duration(milliseconds: 180);
-
-  final ScrollController scrollController;
-  ConversationViewportMode _mode = ConversationViewportMode.initializing;
-  final Set<String> _knownItemIds = {};
-  List<String> _orderedItemIds = const [];
-  final Set<String> _unseenItemIds = {};
-  bool _frameScheduled = false;
-  bool _disposed = false;
-  int _openingGeneration = 0;
-  VoidCallback? _onInitialPositioned;
-
-  ConversationViewportMode get mode => _mode;
-  int get unseenCount => _unseenItemIds.length;
-  bool get isDetached => _mode == ConversationViewportMode.detached;
-
-  // The transcript is reversed. All coordinate assumptions stay here:
-  // visual latest = minScrollExtent; visual oldest = maxScrollExtent.
-  double get _distanceFromLatest {
-    if (!scrollController.hasClients) return 0;
-    final position = scrollController.position;
-    return position.pixels - position.minScrollExtent;
-  }
-
-  bool get isNearLatest =>
-      !scrollController.hasClients ||
-      _distanceFromLatest <= nearLatestThreshold;
-
-  bool get isNearOldest {
-    if (!scrollController.hasClients) return false;
-    final position = scrollController.position;
-    return position.maxScrollExtent - position.pixels <= nearLatestThreshold;
-  }
-
-  void beginOpening({VoidCallback? onInitialPositioned}) {
-    _openingGeneration += 1;
-    _mode = ConversationViewportMode.initializing;
-    _knownItemIds.clear();
-    _orderedItemIds = const [];
-    _unseenItemIds.clear();
-    _onInitialPositioned = onInitialPositioned;
-    _scheduleLatest(immediate: true, generation: _openingGeneration);
-    notifyListeners();
-  }
-
-  void attach({VoidCallback? onInitialPositioned}) {
-    if (_mode == ConversationViewportMode.initializing) {
-      _onInitialPositioned ??= onInitialPositioned;
-      _scheduleLatest(immediate: true, generation: _openingGeneration);
-    } else if (_mode == ConversationViewportMode.following) {
-      _scheduleLatest(immediate: true, generation: _openingGeneration);
-    }
-  }
-
-  void synchronizeItems(List<String> itemIds) {
-    if (_disposed) return;
-    if (_mode == ConversationViewportMode.initializing) {
-      _knownItemIds
-        ..clear()
-        ..addAll(itemIds);
-      _orderedItemIds = List.of(itemIds);
-      _scheduleLatest(immediate: true, generation: _openingGeneration);
-      return;
-    }
-
-    final previousOrder = _orderedItemIds;
-    final added = itemIds.where((id) => !_knownItemIds.contains(id)).toList();
-    final olderHistoryOnly =
-        added.isNotEmpty &&
-        itemIds.length >= previousOrder.length &&
-        _listSuffixEquals(itemIds, previousOrder);
-    _knownItemIds
-      ..clear()
-      ..addAll(itemIds);
-    _orderedItemIds = List.of(itemIds);
-    if (added.isEmpty) {
-      if (_mode == ConversationViewportMode.following) {
-        _scheduleLatest(immediate: true, generation: _openingGeneration);
-      }
-      return;
-    }
-    if (olderHistoryOnly) return;
-
-    if (_mode == ConversationViewportMode.detached) {
-      _preserveDetachedAnchor(added);
-    } else {
-      _scheduleLatest(immediate: true, generation: _openingGeneration);
-    }
-  }
-
-  bool _listSuffixEquals(List<String> values, List<String> suffix) {
-    if (suffix.length > values.length) return false;
-    final start = values.length - suffix.length;
-    for (var index = 0; index < suffix.length; index++) {
-      if (values[start + index] != suffix[index]) return false;
-    }
-    return true;
-  }
-
-  bool handleScrollNotification(ScrollNotification notification) {
-    if (_disposed || !scrollController.hasClients) return false;
-    final userDriven = switch (notification) {
-      ScrollStartNotification(:final dragDetails) => dragDetails != null,
-      ScrollUpdateNotification(:final dragDetails) => dragDetails != null,
-      UserScrollNotification(:final direction) =>
-        direction != ScrollDirection.idle,
-      _ => false,
-    };
-
-    if (isNearLatest) {
-      _setFollowing();
-    } else if (userDriven && _mode != ConversationViewportMode.detached) {
-      _mode = ConversationViewportMode.detached;
-      notifyListeners();
-    }
-    return false;
-  }
-
-  void showLatest() {
-    if (_disposed) return;
-    _mode = ConversationViewportMode.following;
-    _unseenItemIds.clear();
-    notifyListeners();
-    if (!scrollController.hasClients) {
-      _scheduleLatest(immediate: true, generation: _openingGeneration);
-      return;
-    }
-    final position = scrollController.position;
-    final distance = _distanceFromLatest;
-    if (distance > position.viewportDimension * 4) {
-      scrollController.jumpTo(position.minScrollExtent);
-    } else {
-      unawaited(
-        scrollController.animateTo(
-          position.minScrollExtent,
-          duration: _arrivalDuration,
-          curve: Curves.easeOut,
-        ),
-      );
-    }
-  }
-
-  void _setFollowing() {
-    if (_mode == ConversationViewportMode.following && _unseenItemIds.isEmpty) {
-      return;
-    }
-    _mode = ConversationViewportMode.following;
-    _unseenItemIds.clear();
-    notifyListeners();
-  }
-
-  void _preserveDetachedAnchor(List<String> added) {
-    if (!scrollController.hasClients) {
-      _unseenItemIds.addAll(added);
-      notifyListeners();
-      return;
-    }
-    final position = scrollController.position;
-    final oldPixels = position.pixels;
-    final oldMaxExtent = position.maxScrollExtent;
-    _unseenItemIds.addAll(added);
-    notifyListeners();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_disposed || !scrollController.hasClients) return;
-      final current = scrollController.position;
-      final extentGrowth = current.maxScrollExtent - oldMaxExtent;
-      if (extentGrowth <= 0) return;
-      scrollController.jumpTo(
-        (oldPixels + extentGrowth).clamp(
-          current.minScrollExtent,
-          current.maxScrollExtent,
-        ),
-      );
-    });
-  }
-
-  void _scheduleLatest({required bool immediate, required int generation}) {
-    if (_disposed || _frameScheduled) return;
-    _frameScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _frameScheduled = false;
-      if (_disposed || generation != _openingGeneration) return;
-      if (!scrollController.hasClients) return;
-      final position = scrollController.position;
-      scrollController.jumpTo(position.minScrollExtent);
-      if (_mode == ConversationViewportMode.initializing) {
-        _mode = ConversationViewportMode.following;
-        final callback = _onInitialPositioned;
-        _onInitialPositioned = null;
-        notifyListeners();
-        callback?.call();
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _disposed = true;
-    _openingGeneration += 1;
-    _onInitialPositioned = null;
-    scrollController.dispose();
-    super.dispose();
-  }
 }
 
 List<AgentSession> sessionsForProject(
@@ -1286,10 +1190,32 @@ class DitchRuntimeClient implements ProjectCloneClient {
 
   String get socketPath => _transport.socketPath;
 
-  Future<Map<String, dynamic>> request(Object body) => _transport.request(body);
+  Future<Map<String, dynamic>> request(Object body) async {
+    bool usesOss(Object? value) => value is Map
+        ? value.containsKey('Ollama') ||
+              value['inference_endpoint_id'] != null ||
+              value.values.any(usesOss)
+        : value is List && value.any(usesOss);
+    if (usesOss(body)) {
+      final response = await _transport.request('RuntimeStatus');
+      final status = response['RuntimeStatus'];
+      if (status is! Map ||
+          !(status['capabilities'] as List? ?? const []).contains(
+            'ollama_inference_v2',
+          )) {
+        throw const FormatException(
+          'Upgrade the Ditch runtime before using OSS models.',
+        );
+      }
+    }
+    return _transport.request(body);
+  }
 
   Future<Stream<Map<String, dynamic>>> subscribeEvents() =>
       _transport.subscribeEvents();
+
+  Stream<Map<String, dynamic>> subscribeToolEvents() =>
+      _transport.subscribeToolEvents();
 
   Future<RuntimeStatusDto> runtimeStatus() async {
     return RuntimeStatusDto.fromResponse(await request('RuntimeStatus'));
@@ -1567,6 +1493,7 @@ class DitchRuntimeClient implements ProjectCloneClient {
     required String projectRoot,
     required String prompt,
     Map<String, dynamic>? executionProfile,
+    Map<String, dynamic>? turnOptions,
   }) {
     return request({
       'StartCodexSession': {
@@ -1574,6 +1501,7 @@ class DitchRuntimeClient implements ProjectCloneClient {
         'project_name': projectName,
         'project_root': projectRoot,
         'prompt': prompt,
+        'turn_options': ?turnOptions,
         'mode': 'Exec',
         'execution_profile':
             executionProfile ?? AgentExecutionSettings().protocolValue,
@@ -1587,6 +1515,7 @@ class DitchRuntimeClient implements ProjectCloneClient {
     required String threadId,
     required String prompt,
     Map<String, dynamic>? executionProfile,
+    Map<String, dynamic>? turnOptions,
   }) {
     return request({
       'ResumeCodexSession': {
@@ -1594,6 +1523,7 @@ class DitchRuntimeClient implements ProjectCloneClient {
         'project_root': projectRoot,
         'thread_id': threadId,
         'prompt': prompt,
+        'turn_options': ?turnOptions,
         'execution_profile':
             executionProfile ?? AgentExecutionSettings().protocolValue,
       },
@@ -1604,11 +1534,13 @@ class DitchRuntimeClient implements ProjectCloneClient {
     required String agentId,
     required String prompt,
     Map<String, dynamic>? executionProfile,
+    Map<String, dynamic>? turnOptions,
   }) {
     return request({
       'PromptAgent': {
         'agent_id': agentId,
         'prompt': prompt,
+        'turn_options': ?turnOptions,
         'execution_profile':
             executionProfile ?? AgentExecutionSettings().protocolValue,
       },
@@ -1632,6 +1564,20 @@ class DitchRuntimeClient implements ProjectCloneClient {
             : int.tryParse(value['context_window_tokens']?.toString() ?? ''),
       );
     }).toList();
+  }
+
+  Future<Map<String, dynamic>> ollamaRequest(
+    String projectId,
+    Object operation,
+  ) async {
+    final response = await request({
+      'Ollama': {'project_id': projectId, 'operation': operation},
+    });
+    final value = response['Ollama'];
+    if (value is! Map) {
+      throw const FormatException('Unexpected OSS endpoint response');
+    }
+    return Map<String, dynamic>.from(value);
   }
 
   Future<List<CodexInstallationOption>> discoverCodexInstallations() async {
@@ -1951,7 +1897,8 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   final _composerKeys = <String, GlobalKey<AgentComposerState>>{};
   final _promptDrafts = AgentPromptDrafts();
   int _composerFocusGeneration = 0;
-  late final _runtimeClient = widget.runtimeClient ??
+  late final _runtimeClient =
+      widget.runtimeClient ??
       DitchRuntimeClient(deploymentEnvironment: widget.deploymentEnvironment);
   late final _tasks = TaskBoardController(request: _runtimeClient.request);
   EditionWorkspace? _editionWorkspace;
@@ -2083,6 +2030,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   bool _runtimeHomeMismatchReported = false;
   bool _runtimeCodexHomeMatches = true;
   bool _runtimeSupportsAppServerSessions = true;
+  bool _runtimeSupportsOllama = false;
   bool _runtimeSupportsPersistence = true;
   bool _runtimeSupportsAlwaysOnWebAccess = true;
   bool _runtimeCompatibilityReported = false;
@@ -2342,10 +2290,14 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
 
   final Set<String> _remoteTerminalAutoOpenSuppressed = {};
 
-  Future<void> _ensureSelectedProjectTerminal({bool userRequested = false}) async {
+  Future<void> _ensureSelectedProjectTerminal({
+    bool userRequested = false,
+  }) async {
     final project = _selectedProjectOrNull;
     if (project == null) return;
-    if (!userRequested && _remoteTerminalAutoOpenSuppressed.contains(project.sshHostAlias)) return;
+    if (!userRequested &&
+        _remoteTerminalAutoOpenSuppressed.contains(project.sshHostAlias))
+      return;
     final projectId = project.id;
     if (projectId == null || _projectTerminals.containsKey(projectId)) return;
     try {
@@ -2599,7 +2551,8 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     _runtimeEvents = null;
     if (events != null) unawaited(events.cancel());
     _runtimeSnapshotHydrated = false;
-    final terminal = error is DitchRuntimeException &&
+    final terminal =
+        error is DitchRuntimeException &&
         const {
           'runtime_startup_failed',
           'runtime_identity_mismatch',
@@ -2900,7 +2853,17 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     );
     final settingsSections = [
       ...editionSections.where(
-        (section) => showUnfinishedFeatureControls || showGitHubBoardControls || section.id != 'github',
+        (section) =>
+            showUnfinishedFeatureControls ||
+            showGitHubBoardControls ||
+            section.id != 'github',
+      ),
+      EditionSettingsSection(
+        id: 'desktop-open-source',
+        icon: Icons.description_outlined,
+        title: 'Computer Use Licenses',
+        subtitle: 'Peekaboo and its bundled dependencies',
+        dialogBuilder: (_) => const DesktopLicensesDialog(),
       ),
       EditionSettingsSection(
         id: 'license-plans',
@@ -3021,6 +2984,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _checkRuntimeCapabilities(RuntimeStatusDto status) {
+    _runtimeSupportsOllama = status.capabilities.contains(
+      'ollama_inference_v2',
+    );
     _runtimeSupportsAppServerSessions = status.capabilities.contains(
       'app_server_sessions_v2',
     );
@@ -3098,6 +3064,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         final message = _agentChatMessageFromRuntime(
           messageJson,
           identity: agentId == null ? null : 'persisted:$agentId:$ordinal',
+          arrival: ChatMessageArrival.history,
         );
         if (message != null && agentId != null) {
           messagesByAgent.putIfAbsent(agentId, () => []).add(message);
@@ -3297,7 +3264,10 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     if (id == null || !_projects.any((candidate) => candidate.id == id)) {
       throw StateError('Project is no longer registered');
     }
-    final response = await _runtimeClient.renameProject(projectId: id, name: name);
+    final response = await _runtimeClient.renameProject(
+      projectId: id,
+      name: name,
+    );
     final renamed = _projectFromRuntime(response['ProjectRenamed']);
     if (renamed == null || renamed.id != id) {
       throw StateError('Runtime returned an invalid project rename response');
@@ -3789,47 +3759,62 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     );
   }
 
+  bool _newAgentDialogOpen = false;
+
   Future<void> _startCodex() async {
-    FocusManager.instance.primaryFocus?.unfocus();
-    await _activeComposerKey.currentState?.blur();
-    if (!mounted) {
-      return;
-    }
-
-    final prompt = await showDialog<String>(
-      context: context,
-      builder: (context) => StartCodexSessionDialog(
-        initialPrompt: _defaultStartPrompt,
-        settings: _settingsForProject(_selectedProject.id),
-        loadModels:
-            _presentation.value.connection == RuntimeConnectionPhase.connected
-            ? () =>
-                  _runtimeClient.listCodexModels(projectId: _selectedProject.id)
-            : null,
-        skillsController: _tasks.skills,
-        projectId: _selectedProject.id,
-        onTask: () {
-          Navigator.pop(context);
-          unawaited(_chooseTaskForAgent());
-        },
-      ),
-    );
-    if (prompt == null || prompt.trim().isEmpty) {
-      return;
-    }
-
-    final projectId = _selectedProject.id;
-    if (await _startCodexRuntime(prompt.trim())) {
-      _settingsForProject(projectId).launchSkills = [];
+    if (_newAgentDialogOpen) return;
+    _newAgentDialogOpen = true;
+    try {
+      FocusManager.instance.primaryFocus?.unfocus();
+      await _activeComposerKey.currentState?.blur();
+      if (!mounted) return;
+      final project = _selectedProject;
+      final draft = _promptDrafts.forNewAgent(
+        _projectKey(project),
+        _defaultStartPrompt,
+      );
+      await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => StartCodexSessionDialog(
+          runtimeClient: _runtimeClient,
+          initialPrompt: _defaultStartPrompt,
+          settings: _settingsForProject(project.id),
+          loadModels:
+              _presentation.value.connection == RuntimeConnectionPhase.connected
+              ? () => _runtimeClient.listCodexModels(projectId: project.id)
+              : null,
+          skillsController: _tasks.skills,
+          projectId: project.id,
+          promptDraft: draft,
+          isRemote: project.isRemote,
+          onSubmit: (prompt) =>
+              _startCodexRuntime(prompt, visualizer: draft.submittedVisualizer),
+          onTask: () {
+            Navigator.pop(context);
+            unawaited(_chooseTaskForAgent());
+          },
+        ),
+      );
+    } finally {
+      _newAgentDialogOpen = false;
     }
   }
 
-  Future<bool> _startCodexRuntime(String prompt) async {
+  Future<bool> _startCodexRuntime(String prompt, {bool? visualizer}) async {
     final project = _selectedProject;
+    final draft = _promptDrafts.forNewAgent(_projectKey(project), '');
+    final turnOptions = visualizer == null
+        ? draft.submittedTurnOptions
+        : {'computer_use_visualizer': visualizer};
     final profile = _settingsForProject(project.id).protocolValue;
     try {
-      if (!await _prepareProjectForCodex(project) ||
-          !mounted || _selectedProject.id != project.id) {
+      if (!await _prepareProjectForCodex(
+            project,
+            oss: profile['inference_endpoint_id'] != null,
+          ) ||
+          !mounted ||
+          _selectedProject.id != project.id) {
         return false;
       }
       final response = await _runtimeClient.startCodexSession(
@@ -3838,6 +3823,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         projectRoot: project.path,
         prompt: prompt,
         executionProfile: profile,
+        turnOptions: profile['inference_endpoint_id'] != null
+            ? turnOptions
+            : null,
       );
       final run = response['AgentStarted'];
       final session = _agentSessionFromRuntime(run, const []);
@@ -3845,6 +3833,8 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         if (!mounted) return true;
         final existing = _agentSessionByLocalId(session.localId);
         final target = existing ?? session;
+        _promptDrafts.forAgent(session.localId, '').visualizer =
+            draft.visualizer;
         setState(() {
           if (existing == null) {
             _agentSessions.insert(0, session);
@@ -3862,7 +3852,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         _scheduleStatusBarUpdate();
       }
       if (session == null) {
-        throw const FormatException('Runtime did not acknowledge the new agent.');
+        throw const FormatException(
+          'Runtime did not acknowledge the new agent.',
+        );
       }
       return true;
     } on Object catch (error) {
@@ -3876,7 +3868,19 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     }
   }
 
-  Future<bool> _prepareProjectForCodex(DitchProject project) async {
+  Future<bool> _prepareProjectForCodex(
+    DitchProject project, {
+    bool oss = false,
+  }) async {
+    if (oss && !_runtimeSupportsOllama) {
+      _showProjectSetupResult(
+        title: 'Runtime update required',
+        message:
+            'Restart Ditch with an OSS-capable runtime before using this inference server.',
+        isError: true,
+      );
+      return false;
+    }
     if (!_runtimeSupportsAppServerSessions) {
       _showProjectSetupResult(
         title: 'Runtime update required',
@@ -3895,7 +3899,11 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
           );
         }
         final setup = await _runtimeClient.checkRemoteSetup(alias: alias);
-        if (!remoteSetupReadyForExecution(setup, requireCodexSandbox: false)) {
+        if (!remoteSetupReadyForExecution(
+          setup,
+          requireCodexSandbox: false,
+          requireOpenAIAuth: !oss,
+        )) {
           if (!mounted) return false;
           final repaired = await showDialog<bool>(
             context: context,
@@ -3906,6 +3914,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
               initialSetup: setup,
               repairOnly: true,
               requireCodexSandbox: false,
+              requireOpenAIAuth: !oss,
             ),
           );
           if (repaired != true) return false;
@@ -3923,9 +3932,12 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         return false;
       }
     }
-    if (_codexReadiness?.ready != true) {
+    bool ready() => oss
+        ? _codexReadiness?.readyWithoutOpenAIAuth == true
+        : _codexReadiness?.ready == true;
+    if (!ready()) {
       await _refreshCodexReadiness();
-      if (_codexReadiness?.ready != true) {
+      if (!ready()) {
         _showProjectSetupResult(
           title: 'Codex setup required',
           message:
@@ -4052,12 +4064,18 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       return false;
     }
 
+    final turnOptions = _promptDrafts
+        .forAgent(session.localId, '')
+        .submittedTurnOptions;
     final submittedProfile = session.executionSettings.protocolValue;
     try {
       final response = await _runtimeClient.promptAgent(
         agentId: session.localId,
         prompt: cleanPrompt,
         executionProfile: submittedProfile,
+        turnOptions: submittedProfile['inference_endpoint_id'] != null
+            ? turnOptions
+            : null,
       );
       if (response['Accepted'] != true) {
         throw const FormatException('Runtime did not acknowledge the prompt.');
@@ -4385,7 +4403,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       if (alias != null) {
         setState(() {
           _remoteTerminalAutoOpenSuppressed.add(alias);
-          for (final project in _projects.where((project) => project.sshHostAlias == alias)) {
+          for (final project in _projects.where(
+            (project) => project.sshHostAlias == alias,
+          )) {
             _projectTerminals.remove(project.id);
           }
         });
@@ -4401,7 +4421,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
             .toList();
         if (keys.isNotEmpty) {
           setState(() {
-            for (final project in _projects.where((project) => keys.contains(project.id))) {
+            for (final project in _projects.where(
+              (project) => keys.contains(project.id),
+            )) {
               final alias = project.sshHostAlias;
               if (alias != null) _remoteTerminalAutoOpenSuppressed.add(alias);
             }
@@ -4792,6 +4814,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       codexThreadId: agentJson['native_session_id']?.toString(),
       codexTitle: agentJson['codex_title']?.toString(),
       namingFailed: agentJson['naming_failed'] == true,
+      provisionalTitle: agentJson['provisional_title']?.toString(),
       userTitle: agentJson['user_title']?.toString(),
       originCodexHome: agentJson['origin_codex_home']?.toString(),
       currentPrompt: agentJson['current_prompt']?.toString(),
@@ -4848,6 +4871,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   AgentChatMessage? _agentChatMessageFromRuntime(
     Object? messageJson, {
     String? identity,
+    ChatMessageArrival arrival = ChatMessageArrival.live,
   }) {
     if (messageJson is! Map<String, dynamic>) {
       return null;
@@ -4868,6 +4892,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       role: role,
       text: text,
       createdAt: createdAt,
+      arrival: arrival,
     );
   }
 
@@ -5005,7 +5030,11 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     if (!refreshLatest && session.messagesLoaded && !session.hasOlderMessages) {
       return;
     }
-    final initial = refreshLatest || !session.messagesLoaded;
+    final wasLoaded = session.messagesLoaded;
+    final initial = refreshLatest || !wasLoaded;
+    final arrival = refreshLatest && wasLoaded
+        ? ChatMessageArrival.live
+        : ChatMessageArrival.history;
     setState(() {
       session.messagesLoading = true;
       session.historyError = null;
@@ -5045,6 +5074,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
             identity: sequence is int
                 ? 'persisted:${session.localId}:$sequence'
                 : null,
+            arrival: arrival,
           );
           if (message != null) pageItems.add(message);
         }
@@ -5449,68 +5479,82 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                 _maximumInspectorWidth(constraints.maxWidth, showSidebar),
               );
               final modelProjectId = _selectedProject.id;
-              final agentsSurface = AgentPromptDraftScope(
-                drafts: _promptDrafts,
-                projectKey: _projectKey(_selectedProject),
+              final agentsSurface = ChatLinkScope(
+                projectPath: _selectedProject.path,
                 isRemote: _selectedProject.isRemote,
-                child: AgentSettingsScope(
-                  settings: _settingsForProject(_selectedProject.id),
-                  loadModels:
-                      presentation.connection == RuntimeConnectionPhase.connected
-                      ? () => _runtimeClient.listCodexModels(
-                          projectId: modelProjectId,
-                        )
-                      : null,
-                  child: AgentsSurface(
-                    onOpenBoard: () => _openBoard(_selectedProject.id),
-                    sessions: _visibleSessions,
-                    expandedAgentLocalId: _expandedAgentLocalId,
-                    focusedAgentLocalId: _focusedAgentLocalId,
-                    chatViewport: _chatViewport,
-                    agentListController: _agentListController,
-                    composerKey: _idleComposerKey,
-                    composerKeyForAgent: _composerKeyForAgent,
-                    headerKeyForAgent: _agentHeaderKey,
-                    initialPrompt: _defaultStartPrompt,
-                    effectiveCodexHome: _selectedProject.isRemote
-                        ? null
-                        : _effectiveRuntimeCodexHome,
-                    onStartCodex: _startCodex,
-                    onStartPrompt: _startCodexRuntime,
-                    onSubmitPrompt: _submitComposer,
-                    onLoadMessages: _loadAgentMessages,
-                    onStopCodex: _stopCodex,
-                    onDeleteAgent: _deleteAgent,
-                    onRenameAgent: _renameAgent,
-                    hasUnreadResult: (session) =>
-                        unreadResultAttentionIdsForAgent(
-                          attention: _attention,
-                          agentId: session.localId,
-                          readAttentionIds: _readAttentionIds,
-                        ).isNotEmpty,
-                    onFocusAgent: (session) {
-                      if (session != null) _markAgentResultsRead(session);
-                      setState(() {
-                        _focusedAgentLocalId = session?.localId;
-                        if (session != null) {
-                          _expandedAgentLocalId = session.localId;
+                remoteHost: _selectedProject.sshHostAlias,
+                child: AgentPromptDraftScope(
+                  drafts: _promptDrafts,
+                  projectKey: _projectKey(_selectedProject),
+                  isRemote: _selectedProject.isRemote,
+                  child: AgentSettingsScope(
+                    runtimeClient: _runtimeClient,
+                    projectId: modelProjectId,
+                    settings: _settingsForProject(_selectedProject.id),
+                    loadModels:
+                        presentation.connection ==
+                            RuntimeConnectionPhase.connected
+                        ? () => _runtimeClient.listCodexModels(
+                            projectId: modelProjectId,
+                          )
+                        : null,
+                    child: AgentsSurface(
+                      onOpenBoard: () => _openBoard(_selectedProject.id),
+                      sessions: _visibleSessions,
+                      expandedAgentLocalId: _expandedAgentLocalId,
+                      focusedAgentLocalId: _focusedAgentLocalId,
+                      chatViewport: _chatViewport,
+                      agentListController: _agentListController,
+                      composerKey: _idleComposerKey,
+                      composerKeyForAgent: _composerKeyForAgent,
+                      headerKeyForAgent: _agentHeaderKey,
+                      initialPrompt: _defaultStartPrompt,
+                      effectiveCodexHome: _selectedProject.isRemote
+                          ? null
+                          : _effectiveRuntimeCodexHome,
+                      onStartCodex: _startCodex,
+                      onStartPrompt: _startCodexRuntime,
+                      onSubmitPrompt: _submitComposer,
+                      onLoadMessages: _loadAgentMessages,
+                      onStopCodex: _stopCodex,
+                      onDeleteAgent: _deleteAgent,
+                      onRenameAgent: _renameAgent,
+                      hasUnreadResult: (session) =>
+                          unreadResultAttentionIdsForAgent(
+                            attention: _attention,
+                            agentId: session.localId,
+                            readAttentionIds: _readAttentionIds,
+                          ).isNotEmpty,
+                      onFocusAgent: (session) {
+                        if (session != null) _markAgentResultsRead(session);
+                        setState(() {
+                          _focusedAgentLocalId = session?.localId;
+                          if (session != null) {
+                            _expandedAgentLocalId = session.localId;
+                          }
+                        });
+                        final agentId =
+                            session?.localId ?? _expandedAgentLocalId;
+                        if (agentId != null) {
+                          _focusAgentComposerAfterLayout(agentId);
                         }
-                      });
-                      final agentId = session?.localId ?? _expandedAgentLocalId;
-                      if (agentId != null) {
-                        _focusAgentComposerAfterLayout(agentId);
-                      }
-                    },
-                    onToggleExpanded: _toggleExpandedAgent,
+                      },
+                      onToggleExpanded: _toggleExpandedAgent,
+                    ),
                   ),
                 ),
               );
               final selectedTerminal = _selectedProject.id == null
                   ? null
                   : _projectTerminals[_selectedProject.id];
-              final VoidCallback? openClosedTerminal = selectedTerminal == null &&
-                      _remoteTerminalAutoOpenSuppressed.contains(_selectedProject.sshHostAlias)
-                  ? () => unawaited(_ensureSelectedProjectTerminal(userRequested: true))
+              final VoidCallback? openClosedTerminal =
+                  selectedTerminal == null &&
+                      _remoteTerminalAutoOpenSuppressed.contains(
+                        _selectedProject.sshHostAlias,
+                      )
+                  ? () => unawaited(
+                      _ensureSelectedProjectTerminal(userRequested: true),
+                    )
                   : null;
               final selectedFiles = _selectedProject.id == null
                   ? null
@@ -5864,7 +5908,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                 );
               }
 
-              return ColoredBox(
+              return Material(
                 color: context.ditch.workspace,
                 child: Column(
                   children: [
@@ -6178,6 +6222,11 @@ class CodexOnboardingView extends StatelessWidget {
                 onPressed: onAddProject,
                 icon: const Icon(Icons.add),
                 label: const Text('Add Your First Project'),
+              ),
+            if (!ready && report?.readyWithoutOpenAIAuth == true)
+              FilledButton(
+                onPressed: busy ? null : onAddProject,
+                child: const Text('Continue with OSS models'),
               ),
           ],
         ),
@@ -8180,7 +8229,8 @@ class AgentsSurface extends StatelessWidget {
   final String? effectiveCodexHome;
   final VoidCallback onStartCodex;
   final Future<bool> Function(String)? onStartPrompt;
-  final Future<bool> Function(AgentSession session, String prompt) onSubmitPrompt;
+  final Future<bool> Function(AgentSession session, String prompt)
+  onSubmitPrompt;
   final ValueChanged<AgentSession> onLoadMessages;
   final ValueChanged<AgentSession> onStopCodex;
   final ValueChanged<AgentSession> onDeleteAgent;
@@ -8207,7 +8257,9 @@ class AgentsSurface extends StatelessWidget {
                       style: Theme.of(context).textTheme.headlineSmall,
                     ),
                   ),
-                  if ((showUnfinishedFeatureControls || showGitHubBoardControls) && onOpenBoard != null)
+                  if ((showUnfinishedFeatureControls ||
+                          showGitHubBoardControls) &&
+                      onOpenBoard != null)
                     Tooltip(
                       message: 'Open project board',
                       constraints: const BoxConstraints(maxWidth: 180),
@@ -8297,7 +8349,8 @@ class AgentSessionList extends StatelessWidget {
   final String? effectiveCodexHome;
   final Future<bool> Function(String) onStartPrompt;
   final ValueChanged<AgentSession> onToggleExpanded;
-  final Future<bool> Function(AgentSession session, String prompt) onSubmitPrompt;
+  final Future<bool> Function(AgentSession session, String prompt)
+  onSubmitPrompt;
   final ValueChanged<AgentSession> onLoadMessages;
   final ValueChanged<AgentSession> onStopCodex;
   final ValueChanged<AgentSession> onDeleteAgent;
@@ -8459,12 +8512,14 @@ class EditableAgentTitle extends StatefulWidget {
     required this.title,
     required this.hasOverride,
     required this.onRename,
+    this.usesOssModel = false,
     super.key,
   });
 
   final String title;
   final bool hasOverride;
   final ValueChanged<String?> onRename;
+  final bool usesOssModel;
 
   @override
   State<EditableAgentTitle> createState() => _EditableAgentTitleState();
@@ -8521,7 +8576,9 @@ class _EditableAgentTitleState extends State<EditableAgentTitle> {
       );
     }
     return Tooltip(
-      message: widget.hasOverride
+      message: widget.usesOssModel
+          ? 'Click to rename. Save an empty name to generate a title with the selected model.'
+          : widget.hasOverride
           ? 'Click to rename. Clear to restore the Codex title.'
           : widget.title == sessionTitleFailed
           ? 'Automatic naming failed. Click to rename, or save an empty name to retry.'
@@ -8639,6 +8696,9 @@ class ExpandableAgentPanel extends StatelessWidget {
                           hasOverride:
                               session.userTitle?.trim().isNotEmpty ?? false,
                           onRename: onRename,
+                          usesOssModel:
+                              session.executionSettings.inferenceEndpointId !=
+                              null,
                         ),
                       ),
                       if (hasUnreadResult) ...[
@@ -8977,11 +9037,11 @@ class AgentChatPanel extends StatelessWidget {
         ),
       AgentComposer(
         key: composerKey,
+        agentId: hasSession ? conversationId : null,
         isRemote: AgentPromptDraftScope.maybeOf(context)?.isRemote ?? false,
-        draft: AgentPromptDraftScope.maybeOf(context)?.forConversation(
-          conversationId,
-          initialPrompt,
-        ),
+        draft: AgentPromptDraftScope.maybeOf(
+          context,
+        )?.forConversation(conversationId, initialPrompt),
         executionSettings: executionSettings,
         initialText: initialPrompt,
         hasSession: hasSession,
@@ -9057,12 +9117,89 @@ class ConversationTranscript extends StatefulWidget {
 
 class _ConversationTranscriptState extends State<ConversationTranscript> {
   bool get _canRender => widget.ready || widget.approvals.isNotEmpty;
+  List<ConversationItem> _items = const [];
+  final Map<String, GlobalKey> _anchorKeys = {};
+  List<_ConversationAnchor> _anchors = const [];
+  int _anchorGeneration = 0;
+  bool _historyRequestPending = false;
+
+  GlobalKey _anchorKey(String id) => _anchorKeys.putIfAbsent(id, GlobalKey.new);
+
+  _RenderConversationAnchorMarker? _anchorRenderObject(GlobalKey key) {
+    final element = key.currentContext;
+    // Lazy slivers can deactivate a row during this very layout. Its key may
+    // still have a context until finalization; findRenderObject() rejects it.
+    if (element is! RenderObjectElement || !element.mounted) return null;
+    final row = element.renderObject;
+    return row is _RenderConversationAnchorMarker && row.attached ? row : null;
+  }
+
+  void _bindAnchoring() {
+    final controller = widget.viewport.scrollController;
+    if (controller is _ConversationScrollController) {
+      controller.anchorCorrection = _anchorCorrection;
+    }
+  }
+
+  void _captureAnchors() {
+    _anchors = const [];
+    final generation = ++_anchorGeneration;
+    if (!widget.viewport.isDetached || !mounted) return;
+    final anchors = <_ConversationAnchor>[];
+    for (final entry in _anchorKeys.entries) {
+      final row = _anchorRenderObject(entry.value);
+      if (row == null) continue;
+      final y = row.viewportY;
+      if (y != null &&
+          y < widget.viewport.scrollController.position.viewportDimension &&
+          y + row.layoutHeight > 0) {
+        anchors.add(_ConversationAnchor(entry.value, y));
+      }
+    }
+    // Prefer a row whose top is visible over a large partially visible group.
+    anchors.sort(
+      (a, b) => (a.y < 0 ? double.infinity : a.y).compareTo(
+        b.y < 0 ? double.infinity : b.y,
+      ),
+    );
+    _anchors = anchors;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && generation == _anchorGeneration) _anchors = const [];
+    });
+  }
+
+  double? _anchorCorrection(double pixels) {
+    if (!mounted || !widget.viewport.isDetached || _anchors.isEmpty) {
+      return null;
+    }
+    for (final anchor in _anchors) {
+      final row = _anchorRenderObject(anchor.key);
+      if (row == null) continue;
+      final y = row.viewportY;
+      if (y == null) continue;
+      _anchors = const [];
+      // AxisDirection.up: increasing pixels moves an existing row downward.
+      return anchor.y - y;
+    }
+    return null;
+  }
+
+  @override
+  void dispose() {
+    final controller = widget.viewport.scrollController;
+    if (controller is _ConversationScrollController &&
+        controller.anchorCorrection == _anchorCorrection) {
+      controller.anchorCorrection = null;
+    }
+    super.dispose();
+  }
 
   @override
   void initState() {
     super.initState();
+    _bindAnchoring();
     if (_canRender) {
-      widget.viewport.synchronizeItems(_itemIds);
+      _synchronizeItems();
       widget.viewport.attach(onInitialPositioned: widget.onInitialPositioned);
     }
     if (!widget.ready) {
@@ -9076,22 +9213,36 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
   void didUpdateWidget(ConversationTranscript oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.viewport != widget.viewport) {
+      final oldController = oldWidget.viewport.scrollController;
+      if (oldController is _ConversationScrollController &&
+          oldController.anchorCorrection == _anchorCorrection) {
+        oldController.anchorCorrection = null;
+      }
+      _anchors = const [];
+      _anchorKeys.clear();
+      _bindAnchoring();
       if (_canRender) {
         widget.viewport.attach(onInitialPositioned: widget.onInitialPositioned);
       }
+    } else {
+      _captureAnchors();
+    }
+    if (oldWidget.loadingOlder && !widget.loadingOlder) {
+      _historyRequestPending = false;
     }
     if (_canRender) {
-      widget.viewport.synchronizeItems(_itemIds);
+      _synchronizeItems();
       if (!oldWidget.ready && oldWidget.approvals.isEmpty) {
         widget.viewport.attach(onInitialPositioned: widget.onInitialPositioned);
       }
     }
   }
 
-  List<ConversationItem> get _items {
+  void _synchronizeItems() {
     final items = buildConversationItems(
       widget.messages,
       isWorking: widget.isWorking,
+      previousItems: widget.viewport._items,
     );
     for (final approval in widget.approvals) {
       final index = items.indexWhere(
@@ -9102,11 +9253,16 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
         ConversationItem.approval(approval),
       );
     }
-    return items;
+    _items = List.unmodifiable(items);
+    widget.viewport.synchronizeItems(_items);
+    final retained = <String>{
+      for (final item in items) ...[
+        item.identity,
+        for (final tool in item.toolMessages) 'tool-entry:${tool.identity}',
+      ],
+    };
+    _anchorKeys.removeWhere((id, _) => !retained.contains(id));
   }
-
-  List<String> get _itemIds =>
-      _items.map((item) => item.identity).toList(growable: false);
 
   @override
   Widget build(BuildContext context) {
@@ -9130,6 +9286,10 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
         widget.historyError != null;
     final showEmptyState = widget.messages.isEmpty && widget.approvals.isEmpty;
     final items = _items;
+    final indices = <String, int>{
+      for (var i = 0; i < items.length; i++)
+        items[i].identity: items.length - 1 - i,
+    };
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -9139,13 +9299,22 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
                 notification.metrics.axis != Axis.vertical) {
               return false;
             }
-            widget.viewport.handleScrollNotification(notification);
-            if ((notification is ScrollUpdateNotification ||
-                    notification is ScrollEndNotification) &&
+            final towardHistory = widget.viewport.handleScrollNotification(
+              notification,
+            );
+            if (towardHistory &&
                 widget.viewport.isNearOldest &&
                 widget.hasOlderMessages &&
-                !widget.loadingOlder) {
+                !widget.loadingOlder &&
+                !_historyRequestPending &&
+                widget.historyError == null) {
+              _historyRequestPending = true;
               widget.onLoadOlder();
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && !widget.loadingOlder) {
+                  _historyRequestPending = false;
+                }
+              });
             }
             return false;
           },
@@ -9156,6 +9325,10 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
               key: PageStorageKey<String>('transcript-${widget.key}'),
               controller: controller,
               reverse: true,
+              findItemIndexCallback: (key) {
+                if (key is! ValueKey<String>) return null;
+                return indices[key.value];
+              },
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
               itemCount: showEmptyState
                   ? 1
@@ -9177,14 +9350,20 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
                 final item = items[items.length - 1 - index];
                 return KeyedSubtree(
                   key: ValueKey(item.identity),
-                  child: item.approval != null
-                      ? InlineApprovalCard(approval: item.approval!)
-                      : item.isToolGroup
-                      ? ToolActivityGroup(
-                          messages: item.toolMessages,
-                          active: item.isActiveToolGroup,
-                        )
-                      : AgentChatBubble(message: item.message!),
+                  child: _ConversationAnchorMarker(
+                    key: _anchorKey(item.identity),
+                    child: item.approval != null
+                        ? InlineApprovalCard(approval: item.approval!)
+                        : item.isToolGroup
+                        ? ToolActivityGroup(
+                            messages: item.toolMessages,
+                            active: item.isActiveToolGroup,
+                            anchorKeyForTool: (id) =>
+                                _anchorKey('tool-entry:$id'),
+                            onBeforeResize: _captureAnchors,
+                          )
+                        : AgentChatBubble(message: item.message!),
+                  ),
                 );
               },
             ),
@@ -9386,911 +9565,19 @@ class _ThinkingStatusStripState extends State<ThinkingStatusStrip>
   }
 }
 
-class AgentComposer extends StatefulWidget {
-  const AgentComposer({
-    required this.initialText,
-    this.draft,
-    this.isRemote = false,
-    required this.hasSession,
-    required this.isWorking,
-    this.canStop = false,
-    this.enabled = true,
-    required this.onSubmit,
-    required this.onStop,
-    this.onEnlarge,
-    this.onEscape,
-    this.executionSettings,
-    super.key,
-  });
-
-  final String initialText;
-  final AgentPromptDraft? draft;
-  final bool isRemote;
-  final AgentExecutionSettings? executionSettings;
-  final bool hasSession;
-  final bool isWorking;
-  final bool canStop;
-  final bool enabled;
-  /// True only after runtime acceptance; false retains the editable draft.
-  final Future<bool> Function(String) onSubmit;
-  final VoidCallback onStop;
-  final VoidCallback? onEnlarge;
-  final VoidCallback? onEscape;
-
-  @override
-  State<AgentComposer> createState() => AgentComposerState();
-}
-
-class AgentComposerState extends State<AgentComposer> {
-  var _nativeComposerKey = GlobalKey<NativeComposerTextViewState>();
-  static const _minimumEditorHeight = 48.0;
-  static const _maximumEditorHeight = 160.0;
-  late String _draftText;
-  final _localAttachments = <PromptAttachment>[];
-  List<PromptAttachment> get _attachments =>
-      widget.draft?.attachments ?? _localAttachments;
-  String? _attachmentError;
-  int _generation = 0;
-  int _attachmentRevision = 0;
-  int _textRevision = 0;
-  int? _submittingGeneration;
-  Future<void> _dropQueue = Future.value();
-  double _editorHeight = _minimumEditorHeight;
-  bool _composerHasFocus = false;
-  AgentSettingsScope? _scope;
-  AgentExecutionSettings get _settings =>
-      widget.executionSettings ?? _scope?.settings ?? agentExecutionSettings;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _scope = AgentSettingsScope.of(context);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _draftText = widget.draft?.text ?? widget.initialText;
-    widget.draft?.addListener(_draftSubmissionChanged);
-  }
-
-  void _draftSubmissionChanged() {
-    if (!mounted) return;
-    final draft = widget.draft!;
-    final restoreFocus = _composerHasFocus && draft.text != _draftText;
-    setState(() {
-      final text = draft.text;
-      if (text != _draftText) {
-        _draftText = text;
-        _nativeComposerKey = GlobalKey<NativeComposerTextViewState>();
-        _editorHeight = _minimumEditorHeight;
-      }
-    });
-    if (restoreFocus) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && identical(draft, widget.draft)) focus();
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    widget.draft?.removeListener(_draftSubmissionChanged);
-    super.dispose();
-  }
-
-  @override
-  void didUpdateWidget(AgentComposer oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.draft, widget.draft)) {
-      oldWidget.draft?.removeListener(_draftSubmissionChanged);
-      widget.draft?.addListener(_draftSubmissionChanged);
-      _generation++;
-      _dropQueue = Future.value();
-      _attachmentRevision++;
-      _localAttachments.clear();
-      _attachmentError = null;
-      _draftText = widget.draft?.text ?? widget.initialText;
-      _nativeComposerKey = GlobalKey<NativeComposerTextViewState>();
-      _editorHeight = _minimumEditorHeight;
-    } else if (widget.draft == null &&
-        oldWidget.initialText != widget.initialText &&
-        _draftText.trim().isEmpty) {
-      _draftText = widget.initialText;
-    }
-  }
-
-  void focus() {
-    _nativeComposerKey.currentState?.focus();
-  }
-
-  Future<void> blur() async {
-    await _nativeComposerKey.currentState?.blur();
-  }
-
-  void _includeFiles(List<String> paths) {
-    final generation = _generation;
-    // Serial validation preserves the order of consecutive multi-file drops.
-    _dropQueue = _dropQueue.then((_) async {
-      if (!mounted || generation != _generation || !widget.enabled) return;
-      if (widget.isRemote) {
-        setState(
-          () => _attachmentError =
-              'Local file inclusion is unavailable for SSH projects. Use a path on the remote machine.',
-        );
-        return;
-      }
-      final valid = <PromptAttachment>[];
-      final invalid = <String>[];
-      for (final path in paths) {
-        final attachment = PromptAttachment(path);
-        if (path.startsWith('/') && await attachment.isReadable) {
-          valid.add(attachment);
-        } else {
-          invalid.add(attachment.filename);
-        }
-      }
-      if (!mounted ||
-          generation != _generation ||
-          !widget.enabled ||
-          widget.isRemote) {
-        return;
-      }
-      setState(() {
-        final existing = _attachments.map((file) => file.path).toSet();
-        for (final file in valid) {
-          if (existing.add(file.path)) _attachments.add(file);
-        }
-        _attachmentRevision++;
-        widget.draft?.revision++;
-        _attachmentError = invalid.isEmpty
-            ? null
-            : 'Cannot include ${invalid.join(', ')}. Choose readable regular files.';
-      });
-    });
-  }
-
-  Future<void> submit() async {
-    if (!widget.enabled ||
-        widget.isWorking ||
-        widget.canStop ||
-        _submittingGeneration == _generation ||
-        widget.draft?.submitting == true) {
-      return;
-    }
-    final generation = _generation;
-    setState(() => _submittingGeneration = generation);
-    final editor = _nativeComposerKey.currentState;
-    final draft = widget.draft;
-    draft?.beginSubmission();
-    var accepted = false;
-    var submittedRevision = draft?.revision ?? 0;
-    var submittedAttachments = <PromptAttachment>[];
-    bool current() =>
-        mounted &&
-        generation == _generation &&
-        identical(editor, _nativeComposerKey.currentState) &&
-        identical(draft, widget.draft) &&
-        widget.enabled &&
-        !widget.isWorking &&
-        !widget.canStop;
-    try {
-      await _dropQueue;
-      if (!current()) return;
-      final revision = _attachmentRevision;
-      final nativeText = await editor?.currentText() ?? _draftText;
-      if (!current()) return;
-      final attachments = List<PromptAttachment>.of(_attachments);
-      if (attachments.isNotEmpty && widget.isRemote) {
-        setState(
-          () => _attachmentError =
-              'Local file inclusion is unavailable for SSH projects. Remove these files to send.',
-        );
-        return;
-      }
-      for (final attachment in attachments) {
-        if (!await attachment.isReadable) {
-          if (current()) {
-            setState(
-              () => _attachmentError =
-                  'Cannot read ${attachment.filename}. Restore the file or remove it to send.',
-            );
-          }
-          return;
-        }
-      }
-      if (!current() || revision != _attachmentRevision) return;
-      // Do not clear edits made while file availability was being checked.
-      if ((await editor?.currentText() ?? _draftText) != nativeText ||
-          !current() ||
-          revision != _attachmentRevision) {
-        return;
-      }
-      final prompt = serializeAttachedPrompt(nativeText, attachments);
-      if (prompt.isEmpty) return;
-      _handleChanged(nativeText);
-      final textRevision = _textRevision;
-      submittedRevision = draft?.revision ?? 0;
-      submittedAttachments = attachments;
-      accepted = await widget.onSubmit(prompt);
-      bool sameComposer() => mounted && generation == _generation &&
-          identical(draft, widget.draft) &&
-          identical(editor, _nativeComposerKey.currentState);
-      if (accepted && sameComposer()) {
-        final beforeRead = _textRevision;
-        final latestText = await editor?.currentText() ?? _draftText;
-        if (sameComposer() && beforeRead == _textRevision) {
-          // Native text can be ahead of its textChanged notification.
-          _handleChanged(latestText);
-          if (draft == null && textRevision == _textRevision &&
-              revision == _attachmentRevision && latestText == nativeText) {
-            _handleChanged('');
-            setState(() {
-              _attachments.clear();
-              _attachmentRevision++;
-              _attachmentError = null;
-            });
-            await editor?.clearText();
-          }
-        }
-      }
-    } on Object catch (error) {
-      if (mounted && generation == _generation) {
-        if (accepted) draft?.revision++;
-        setState(() => _attachmentError = accepted
-            ? 'Prompt accepted, but the draft could not be cleared: $error'
-            : 'Prompt was not accepted: $error');
-      }
-    } finally {
-      draft?.finishSubmission(
-        accepted: accepted,
-        submittedRevision: submittedRevision,
-        submittedAttachments: submittedAttachments,
-      );
-      if (_submittingGeneration == generation) {
-        if (mounted) {
-          setState(() => _submittingGeneration = null);
-        } else {
-          _submittingGeneration = null;
-        }
-      }
-    }
-  }
-
-  void _handleChanged(String text) {
-    widget.draft?.text = text;
-    if (_draftText == text) {
-      return;
-    }
-    _textRevision++;
-    setState(() => _draftText = text);
-  }
-
-  void _handleFocusChanged(bool focused) {
-    if (_composerHasFocus == focused) return;
-    setState(() => _composerHasFocus = focused);
-  }
-
-  void _handleContentHeightChanged(double height) {
-    final nextHeight = height
-        .clamp(_minimumEditorHeight, _maximumEditorHeight)
-        .toDouble();
-    if ((_editorHeight - nextHeight).abs() < 1) return;
-    setState(() => _editorHeight = nextHeight);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final hasText = _draftText.trim().isNotEmpty || _attachments.isNotEmpty;
-    final actionLabel = widget.hasSession ? 'Send' : 'Start';
-    final actionIcon = widget.hasSession ? Icons.send : Icons.play_arrow;
-    final editable = widget.enabled;
-    final canSubmit = widget.enabled && !widget.isWorking && !widget.canStop &&
-        _submittingGeneration != _generation && widget.draft?.submitting != true;
-
-    return NativeFileDropRegion(
-      key: ValueKey(_generation),
-      enabled: widget.enabled,
-      remote: widget.isRemote,
-      onDrop: _includeFiles,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: GestureDetector(
-          key: const Key('composer-focus-surface'),
-          behavior: HitTestBehavior.opaque,
-          excludeFromSemantics: true,
-          onTap: editable ? focus : null,
-          child: Container(
-            decoration: BoxDecoration(
-              color: context.ditch.surfaceHover,
-              borderRadius: BorderRadius.circular(context.ditch.radiusMedium),
-              border: Border.all(
-                color: _composerHasFocus
-                    ? context.ditch.accent.withValues(alpha: 0.72)
-                    : context.ditch.separator.withValues(alpha: 0.72),
-              ),
-            ),
-            padding: const EdgeInsets.all(10),
-            child: ListenableBuilder(
-              listenable: _settings,
-              builder: (context, _) => Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (_attachments.isNotEmpty) ...[
-                    PromptAttachments(
-                      attachments: _attachments,
-                      onRemove: widget.enabled
-                          ? (file) => setState(() {
-                              _attachments.remove(file);
-                              _attachmentRevision++;
-                              widget.draft?.revision++;
-                              _attachmentError = null;
-                            })
-                          : null,
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  if (_attachmentError != null)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Semantics(
-                        liveRegion: true,
-                        child: Text(
-                          _attachmentError!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
-                          ),
-                        ),
-                      ),
-                    ),
-                  LayoutBuilder(
-                    builder: (context, constraints) => Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(
-                          child: AnimatedContainer(
-                            key: const Key('composer-editor-shell'),
-                            duration: MediaQuery.disableAnimationsOf(context)
-                                ? const Duration(milliseconds: 1)
-                                : const Duration(milliseconds: 120),
-                            curve: Curves.easeOut,
-                            height: _editorHeight,
-                            child: NativeComposerTextView(
-                              key: _nativeComposerKey,
-                              initialText: _draftText,
-                              enabled: editable,
-                              placeholder: widget.hasSession
-                                  ? 'Send a follow-up to Codex'
-                                  : 'Tell Codex what to do',
-                              onChanged: _handleChanged,
-                              onFocusChanged: _handleFocusChanged,
-                              onContentHeightChanged:
-                                  _handleContentHeightChanged,
-                              onSubmitRequested: submit,
-                              onEnlarge: widget.onEnlarge,
-                              onEscape: widget.onEscape,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        if (widget.canStop)
-                          IconButton.filledTonal(
-                            onPressed: widget.onStop,
-                            tooltip: 'Stop Codex',
-                            icon: const Icon(Icons.stop_circle_outlined),
-                          )
-                        else if (constraints.maxWidth < 190)
-                          FilledButton.icon(
-                            onPressed: hasText && canSubmit ? submit : null,
-                            icon: Icon(actionIcon),
-                            label: Text(actionLabel),
-                            style: FilledButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                              ),
-                            ),
-                          )
-                        else
-                          FilledButton.icon(
-                            onPressed: hasText && canSubmit ? submit : null,
-                            icon: Icon(actionIcon),
-                            label: Text(actionLabel),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  AgentExecutionControls(
-                    settings: _settings,
-                    loadModels: _scope?.loadModels,
-                    appliesNextTurn: widget.isWorking || widget.canStop,
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class AgentExecutionControls extends StatefulWidget {
-  const AgentExecutionControls({
-    required this.settings,
-    this.loadModels,
-    this.appliesNextTurn = false,
-    super.key,
-  });
-
-  final AgentExecutionSettings settings;
-  final Future<List<AgentModelOption>> Function()? loadModels;
-  final bool appliesNextTurn;
-
-  @override
-  State<AgentExecutionControls> createState() => _AgentExecutionControlsState();
-}
-
-class _AgentExecutionControlsState extends State<AgentExecutionControls> {
-  AgentExecutionSettings? _loadedSettings;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadModels();
-  }
-
-  @override
-  void didUpdateWidget(AgentExecutionControls oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _loadModels();
-  }
-
-  void _loadModels() {
-    if (widget.loadModels == null) {
-      _loadedSettings = null;
-      return;
-    }
-    if (identical(_loadedSettings, widget.settings)) return;
-    final settings = _loadedSettings = widget.settings;
-    final load = widget.loadModels!;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(settings.loadModels(load));
-    });
-  }
-
-  Future<void> _selectApproval(AgentApprovalPreset value) async {
-    if (value == AgentApprovalPreset.fullAccess) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          icon: const Icon(Icons.warning_amber_rounded),
-          title: const Text('Enable Full Access?'),
-          content: const Text(
-            'Codex will run without approval prompts or sandbox restrictions and can access the internet and files on the computer running this project.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Enable Full Access'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-    }
-    widget.settings.setApproval(value);
-  }
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.settings,
-    builder: (context, _) {
-      const controlWidth = 220.0;
-      return Wrap(
-        spacing: 16,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          SizedBox(
-            width: controlWidth,
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<AgentApprovalPreset>(
-                value: widget.settings.approval,
-                isDense: true,
-                isExpanded: true,
-                onChanged: (value) {
-                  if (value != null) {
-                    unawaited(_selectApproval(value));
-                  }
-                },
-                items: const [
-                  DropdownMenuItem(
-                    value: AgentApprovalPreset.ask,
-                    child: Text('Ask for approval'),
-                  ),
-                  DropdownMenuItem(
-                    value: AgentApprovalPreset.approveForMe,
-                    child: Text('Approve for me'),
-                  ),
-                  DropdownMenuItem(
-                    value: AgentApprovalPreset.fullAccess,
-                    child: Text('Full Access'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          SizedBox(
-            width: controlWidth,
-            child: Row(
-              children: [
-                Expanded(
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String?>(
-                      value: widget.settings.model,
-                      hint: const Text('Default model'),
-                      isDense: true,
-                      isExpanded: true,
-                      onChanged: widget.settings.setModel,
-                      items: [
-                        const DropdownMenuItem<String?>(
-                          value: null,
-                          child: Text('Default model'),
-                        ),
-                        if (widget.settings.model != null &&
-                            !widget.settings.models.any(
-                              (m) => m.id == widget.settings.model,
-                            ))
-                          DropdownMenuItem<String?>(
-                            value: widget.settings.model,
-                            child: Text(widget.settings.model!),
-                          ),
-                        ...widget.settings.models.map(
-                          (model) => DropdownMenuItem<String?>(
-                            value: model.id,
-                            child: Text(model.displayName),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                ContextWindowIndicator(model: widget.settings.selectedModel),
-              ],
-            ),
-          ),
-          if (widget.settings.loadingModels) const Text('Loading models…'),
-          if (widget.settings.modelError != null)
-            TextButton(
-              onPressed: widget.loadModels == null
-                  ? null
-                  : () => widget.settings.loadModels(widget.loadModels!),
-              child: Text(widget.settings.modelError!),
-            ),
-          if (widget.appliesNextTurn) const Text('Applies next turn'),
-        ],
-      );
-    },
-  );
-}
-
-class ContextWindowIndicator extends StatelessWidget {
-  const ContextWindowIndicator({required this.model, super.key});
-
-  final AgentModelOption? model;
-
-  @override
-  Widget build(BuildContext context) {
-    final limit = model?.contextWindowTokens;
-    final label = limit == null
-        ? 'Context size unavailable'
-        : '${_formatTokens(limit)} context window; live usage is unavailable';
-    return Tooltip(
-      message: label,
-      child: Semantics(
-        label: label,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: context.ditch.surface,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.data_usage_outlined,
-                  size: 14,
-                  color: limit == null ? Theme.of(context).disabledColor : null,
-                ),
-                if (limit != null) ...[
-                  const SizedBox(width: 3),
-                  Text(
-                    _formatTokens(limit),
-                    style: Theme.of(context).textTheme.labelSmall,
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  static String _formatTokens(int tokens) =>
-      tokens >= 1000 ? '${(tokens / 1000).round()}k' : '$tokens';
-}
-
-class NativeComposerTextView extends StatefulWidget {
-  const NativeComposerTextView({
-    required this.initialText,
-    required this.enabled,
-    required this.placeholder,
-    required this.onChanged,
-    required this.onFocusChanged,
-    required this.onContentHeightChanged,
-    required this.onSubmitRequested,
-    this.onEnlarge,
-    this.onEscape,
-    super.key,
-  });
-
-  final String initialText;
-  final bool enabled;
-  final String placeholder;
-  final ValueChanged<String> onChanged;
-  final ValueChanged<bool> onFocusChanged;
-  final ValueChanged<double> onContentHeightChanged;
-  final VoidCallback onSubmitRequested;
-  final VoidCallback? onEnlarge;
-  final VoidCallback? onEscape;
-
-  @override
-  State<NativeComposerTextView> createState() => NativeComposerTextViewState();
-}
-
-class NativeComposerTextViewState extends State<NativeComposerTextView> {
-  MethodChannel? _channel;
-  bool? _lastSentEnabled;
-  bool _focusRequested = false;
-  int? _lastAppearanceHash;
-  late final TextEditingController _fallbackController;
-  late final FocusNode _fallbackFocusNode;
-
-  @override
-  void initState() {
-    super.initState();
-    _fallbackController = TextEditingController(text: widget.initialText);
-    _fallbackFocusNode = FocusNode();
-    _fallbackFocusNode.addListener(_handleFallbackFocusChanged);
-  }
-
-  @override
-  void didUpdateWidget(NativeComposerTextView oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.initialText != widget.initialText &&
-        _fallbackController.text.trim().isEmpty) {
-      _fallbackController.text = widget.initialText;
-      final channel = _channel;
-      if (channel != null &&
-          !kIsWeb &&
-          defaultTargetPlatform == TargetPlatform.macOS) {
-        unawaited(channel.invokeMethod<void>('setText', widget.initialText));
-      }
-    }
-    _syncNativeEnabled();
-  }
-
-  @override
-  void dispose() {
-    _fallbackFocusNode.removeListener(_handleFallbackFocusChanged);
-    _channel?.setMethodCallHandler(null);
-    _channel = null;
-    _fallbackController.dispose();
-    _fallbackFocusNode.dispose();
-    super.dispose();
-  }
-
-  void _handleFallbackFocusChanged() {
-    widget.onFocusChanged(_fallbackFocusNode.hasFocus);
-  }
-
-  Future<void> focus() async {
-    _focusRequested = true;
-    final channel = _channel;
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) {
-      _fallbackFocusNode.requestFocus();
-      return;
-    }
-    if (channel == null) return;
-
-    try {
-      final focused = await channel.invokeMethod<bool>('focus') ?? false;
-      if (!focused && mounted && _focusRequested) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _focusRequested && identical(_channel, channel)) {
-            unawaited(channel.invokeMethod<bool>('focus'));
-          }
-        });
-      }
-    } on MissingPluginException {
-      return;
-    }
-  }
-
-  Future<void> blur() async {
-    _focusRequested = false;
-    _fallbackFocusNode.unfocus();
-    final channel = _channel;
-    if (channel == null ||
-        kIsWeb ||
-        defaultTargetPlatform != TargetPlatform.macOS) {
-      return;
-    }
-
-    try {
-      await channel.invokeMethod<void>('blur');
-    } on MissingPluginException {
-      return;
-    }
-  }
-
-  Future<String> currentText() async {
-    final channel = _channel;
-    if (channel == null ||
-        kIsWeb ||
-        defaultTargetPlatform != TargetPlatform.macOS) {
-      return _fallbackController.text;
-    }
-
-    return await channel.invokeMethod<String>('getText') ?? '';
-  }
-
-  Future<void> clearText() async {
-    _fallbackController.clear();
-    widget.onChanged('');
-
-    final channel = _channel;
-    if (channel == null ||
-        kIsWeb ||
-        defaultTargetPlatform != TargetPlatform.macOS) {
-      return;
-    }
-
-    await channel.invokeMethod<void>('clearText');
-  }
-
-  Future<void> _syncNativeEnabled() async {
-    final channel = _channel;
-    if (channel == null ||
-        kIsWeb ||
-        defaultTargetPlatform != TargetPlatform.macOS) {
-      return;
-    }
-
-    if (_lastSentEnabled != widget.enabled) {
-      _lastSentEnabled = widget.enabled;
-      await channel.invokeMethod<void>('setEnabled', widget.enabled);
-    }
-  }
-
-  Map<String, Object> _appearance(BuildContext context) {
-    final tokens = context.ditch;
-    return {
-      'textColor': tokens.ink.toARGB32(),
-      'placeholderColor': tokens.muted.toARGB32(),
-      'caretColor': tokens.accent.toARGB32(),
-      'fontName': 'Avenir Next',
-    };
-  }
-
-  Future<void> _syncNativeAppearance(BuildContext context) async {
-    final channel = _channel;
-    if (channel == null || !mounted) return;
-    final appearance = _appearance(context);
-    final hash = Object.hashAll(appearance.values);
-    if (_lastAppearanceHash == hash) return;
-    _lastAppearanceHash = hash;
-    await channel.invokeMethod<void>('setAppearance', appearance);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_channel != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_syncNativeAppearance(context));
-      });
-    }
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) {
-      return CallbackShortcuts(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.enter):
-              widget.onSubmitRequested,
-          const SingleActivator(LogicalKeyboardKey.numpadEnter):
-              widget.onSubmitRequested,
-        },
-        child: TextField(
-          controller: _fallbackController,
-          focusNode: _fallbackFocusNode,
-          enabled: widget.enabled,
-          minLines: 1,
-          maxLines: 5,
-          onChanged: widget.onChanged,
-          decoration: InputDecoration(
-            hintText: widget.placeholder,
-            border: InputBorder.none,
-            isDense: true,
-          ),
-        ),
-      );
-    }
-
-    return AppKitView(
-      viewType: 'the_ditch/composer_text_view',
-      creationParams: {
-        'text': _fallbackController.text,
-        'enabled': widget.enabled,
-        'placeholder': widget.placeholder,
-        'fontSize': 14.0,
-        'escapeEnabled': widget.onEscape != null,
-        ..._appearance(context),
-      },
-      creationParamsCodec: const StandardMessageCodec(),
-      onPlatformViewCreated: (id) {
-        final channel = MethodChannel('the_ditch/composer_text_view/$id');
-        _channel = channel;
-        _lastSentEnabled = widget.enabled;
-        unawaited(_syncNativeAppearance(context));
-        channel.setMethodCallHandler((call) async {
-          if (call.method == 'textChanged') {
-            final text = call.arguments as String? ?? '';
-            if (_fallbackController.text != text) {
-              _fallbackController.value = TextEditingValue(
-                text: text,
-                selection: TextSelection.collapsed(offset: text.length),
-              );
-            }
-            widget.onChanged(text);
-          } else if (call.method == 'focusChanged') {
-            final focused = call.arguments as bool? ?? false;
-            _focusRequested = focused;
-            widget.onFocusChanged(focused);
-          } else if (call.method == 'contentHeightChanged') {
-            final height = (call.arguments as num?)?.toDouble();
-            if (height != null) widget.onContentHeightChanged(height);
-          } else if (call.method == 'enlargeRequested') {
-            widget.onEnlarge?.call();
-          } else if (call.method == 'escapePressed') {
-            widget.onEscape?.call();
-          } else if (call.method == 'submitRequested') {
-            widget.onSubmitRequested();
-          }
-        });
-        if (_focusRequested) {
-          channel.invokeMethod<void>('focus');
-        }
-      },
-    );
-  }
-}
-
 class ToolActivityGroup extends StatefulWidget {
   const ToolActivityGroup({
     required this.messages,
     required this.active,
+    this.anchorKeyForTool,
+    this.onBeforeResize,
     super.key,
   });
 
   final List<AgentChatMessage> messages;
   final bool active;
+  final GlobalKey Function(String)? anchorKeyForTool;
+  final VoidCallback? onBeforeResize;
 
   @override
   State<ToolActivityGroup> createState() => _ToolActivityGroupState();
@@ -10346,7 +9633,10 @@ class _ToolActivityGroupState extends State<ToolActivityGroup> {
                       borderRadius: BorderRadius.circular(
                         context.ditch.radiusMedium,
                       ),
-                      onTap: () => setState(() => _expanded = !_expanded),
+                      onTap: () {
+                        widget.onBeforeResize?.call();
+                        setState(() => _expanded = !_expanded);
+                      },
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
                         child: Row(
@@ -10394,39 +9684,44 @@ class _ToolActivityGroupState extends State<ToolActivityGroup> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           for (var index = 0; index < count; index++) ...[
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  child: SelectionArea(
-                                    child: Text(
-                                      widget.messages[index].text,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            color: foreground,
-                                            height: 1.4,
-                                            fontFamily: 'SF Mono',
-                                            fontSize: 12.5,
-                                          ),
+                            _ConversationAnchorMarker(
+                              key: widget.anchorKeyForTool?.call(
+                                widget.messages[index].identity,
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(
+                                    child: SelectionArea(
+                                      child: Text(
+                                        widget.messages[index].text,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              color: foreground,
+                                              height: 1.4,
+                                              fontFamily: 'SF Mono',
+                                              fontSize: 12.5,
+                                            ),
+                                      ),
                                     ),
                                   ),
-                                ),
-                                IconButton(
-                                  visualDensity: VisualDensity.compact,
-                                  tooltip: 'Copy tool action',
-                                  icon: const Icon(
-                                    Icons.copy_outlined,
-                                    size: 15,
-                                  ),
-                                  onPressed: () => Clipboard.setData(
-                                    ClipboardData(
-                                      text: widget.messages[index].text,
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    tooltip: 'Copy tool action',
+                                    icon: const Icon(
+                                      Icons.copy_outlined,
+                                      size: 15,
+                                    ),
+                                    onPressed: () => Clipboard.setData(
+                                      ClipboardData(
+                                        text: widget.messages[index].text,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                             if (index < count - 1)
                               Divider(
@@ -10455,6 +9750,7 @@ class AgentChatBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final linkContext = ChatLinkScope.maybeOf(context);
     final colors = Theme.of(context).colorScheme;
     final (
       label,
@@ -10539,7 +9835,12 @@ class AgentChatBubble extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     if (message.role == ChatMessageRole.assistant)
-                      AssistantMessageContent(text: message.text)
+                      AssistantMessageContent(
+                        text: message.text,
+                        projectPath: linkContext?.projectPath,
+                        isRemote: linkContext?.isRemote ?? false,
+                        remoteHost: linkContext?.remoteHost,
+                      )
                     else if (message.role == ChatMessageRole.tool)
                       SelectionArea(
                         child: Text(
@@ -10652,7 +9953,8 @@ class _ProjectToolsPanelState extends State<ProjectToolsPanel> {
   @override
   void didUpdateWidget(ProjectToolsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.terminal == null && widget.onStartTerminal == null &&
+    if (widget.terminal == null &&
+        widget.onStartTerminal == null &&
         oldWidget.terminal?.projectId != widget.terminal?.projectId) {
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => widget.onEnsureTerminal(),
@@ -10706,7 +10008,12 @@ class _ProjectToolsPanelState extends State<ProjectToolsPanel> {
             onPresentationChanged: widget.onPresentationChanged,
           ),
           if (widget.dockedTerminalExpanded)
-            Expanded(child: ProjectTerminalBody(terminal: terminal, onStartTerminal: widget.onStartTerminal)),
+            Expanded(
+              child: ProjectTerminalBody(
+                terminal: terminal,
+                onStartTerminal: widget.onStartTerminal,
+              ),
+            ),
           if (widget.showFiles) ...[
             ProjectFilesHeader(
               expanded: widget.dockedFilesExpanded,
@@ -11216,7 +10523,12 @@ class ProjectTerminalSurface extends StatelessWidget {
 }
 
 class ProjectTerminalBody extends StatelessWidget {
-  const ProjectTerminalBody({required this.terminal, this.onEscape, this.onStartTerminal, super.key});
+  const ProjectTerminalBody({
+    required this.terminal,
+    this.onEscape,
+    this.onStartTerminal,
+    super.key,
+  });
 
   final ProjectTerminalSession? terminal;
   final VoidCallback? onEscape;
@@ -11225,13 +10537,15 @@ class ProjectTerminalBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return terminal == null
-        ? Center(child: onStartTerminal == null
-            ? const Text('Starting project shell…')
-            : TextButton.icon(
-                onPressed: onStartTerminal,
-                icon: const Icon(Icons.terminal, size: 16),
-                label: const Text('Open terminal'),
-              ))
+        ? Center(
+            child: onStartTerminal == null
+                ? const Text('Starting project shell…')
+                : TextButton.icon(
+                    onPressed: onStartTerminal,
+                    icon: const Icon(Icons.terminal, size: 16),
+                    label: const Text('Open terminal'),
+                  ),
+          )
         : TerminalView(
             terminal!.terminal,
             autofocus: false,
@@ -11453,8 +10767,15 @@ bool remoteSetupCheckHasState(
 bool remoteSetupReadyForExecution(
   Map<String, dynamic> setup, {
   required bool requireCodexSandbox,
+  bool requireOpenAIAuth = true,
 }) =>
-    setup['ready'] == true &&
+    (requireOpenAIAuth
+        ? setup['ready'] == true
+        : remoteSetupCheckHasState(
+            setup,
+            key: 'oss_execution',
+            state: 'ready',
+          )) &&
     (!requireCodexSandbox ||
         remoteSetupCheckHasState(setup, key: 'codex_sandbox', state: 'ready'));
 
@@ -11481,6 +10802,7 @@ class AddRemoteProjectDialog extends StatefulWidget {
     this.initialSetup,
     this.repairOnly = false,
     this.requireCodexSandbox = false,
+    this.requireOpenAIAuth = true,
     super.key,
   });
   final DitchRuntimeClient client;
@@ -11488,6 +10810,7 @@ class AddRemoteProjectDialog extends StatefulWidget {
   final Map<String, dynamic>? initialSetup;
   final bool repairOnly;
   final bool requireCodexSandbox;
+  final bool requireOpenAIAuth;
 
   @override
   State<AddRemoteProjectDialog> createState() => _AddRemoteProjectDialogState();
@@ -11608,6 +10931,7 @@ class _AddRemoteProjectDialogState extends State<AddRemoteProjectDialog> {
     final ready = remoteSetupReadyForExecution(
       setup,
       requireCodexSandbox: widget.requireCodexSandbox,
+      requireOpenAIAuth: widget.requireOpenAIAuth,
     );
     final home = setup['home_directory']?.toString().trim();
     final offerSandboxSetup = remoteSetupShouldConfigureSandbox(
@@ -11648,17 +10972,26 @@ class _AddRemoteProjectDialogState extends State<AddRemoteProjectDialog> {
       _error = null;
     });
     try {
-      await _followRuntimeUpdate(await widget.client.installRemoteRuntime(alias));
+      await _followRuntimeUpdate(
+        await widget.client.installRemoteRuntime(alias),
+      );
     } on Object catch (error) {
       if (!mounted) return;
-      setState(() { _busy = false; _error = '$error'; });
+      setState(() {
+        _busy = false;
+        _error = '$error';
+      });
     }
   }
 
   Future<void> _followRuntimeUpdate(Map<String, dynamic> setup) async {
     var pollFailures = 0;
     while (mounted && setup['connection_state'] == 'updating') {
-      setState(() { _setup = setup; _busy = true; _error = null; });
+      setState(() {
+        _setup = setup;
+        _busy = true;
+        _error = null;
+      });
       await Future<void>.delayed(const Duration(seconds: 1));
       if (!mounted) return;
       try {
@@ -11669,13 +11002,20 @@ class _AddRemoteProjectDialogState extends State<AddRemoteProjectDialog> {
         // or require another Install / Repair click.
         if (++pollFailures < 5) continue;
         if (!mounted) return;
-        setState(() { _busy = false; _error = '$error'; });
+        setState(() {
+          _busy = false;
+          _error = '$error';
+        });
         return;
       }
     }
     if (!mounted) return;
     if (setup['connection_state'] == 'update_failed') {
-      setState(() { _setup = setup; _busy = false; _error = setup['last_error']?.toString(); });
+      setState(() {
+        _setup = setup;
+        _busy = false;
+        _error = setup['last_error']?.toString();
+      });
       return;
     }
     await _acceptSetup(setup);
@@ -11864,13 +11204,19 @@ class _AddRemoteProjectDialogState extends State<AddRemoteProjectDialog> {
         remoteSetupReadyForExecution(
           _setup!,
           requireCodexSandbox: widget.requireCodexSandbox,
+          requireOpenAIAuth: widget.requireOpenAIAuth,
         );
     final selectingDirectory = effectiveReady && _selectingDirectory;
     final runtimeNeedsInstall =
         checks is List &&
         checks.whereType<Map>().any(
-          (item) => item['key'] == 'runtime' &&
-              ['missing', 'install_available', 'checking'].contains(item['state']),
+          (item) =>
+              item['key'] == 'runtime' &&
+              [
+                'missing',
+                'install_available',
+                'checking',
+              ].contains(item['state']),
         );
     final codexNeedsInstall =
         checks is List &&
@@ -11930,7 +11276,8 @@ class _AddRemoteProjectDialogState extends State<AddRemoteProjectDialog> {
       content: SizedBox(
         width: 600,
         height: 520,
-        child: _busy && _hosts.isEmpty && _setup?['connection_state'] != 'updating'
+        child:
+            _busy && _hosts.isEmpty && _setup?['connection_state'] != 'updating'
             ? const Center(child: CircularProgressIndicator())
             : ListView(
                 children: [
@@ -12606,19 +11953,27 @@ class StartCodexSessionDialog extends StatefulWidget {
   const StartCodexSessionDialog({
     required this.initialPrompt,
     this.onTask,
+    this.onSubmit,
     this.settings,
     this.loadModels,
+    this.runtimeClient,
     this.skillsController,
     this.projectId,
+    this.promptDraft,
+    this.isRemote = false,
     super.key,
   });
 
   final String initialPrompt;
   final AgentExecutionSettings? settings;
   final Future<List<AgentModelOption>> Function()? loadModels;
+  final DitchRuntimeClient? runtimeClient;
   final VoidCallback? onTask;
+  final Future<bool> Function(String)? onSubmit;
   final SkillsController? skillsController;
   final String? projectId;
+  final AgentPromptDraft? promptDraft;
+  final bool isRemote;
 
   @override
   State<StartCodexSessionDialog> createState() =>
@@ -12626,106 +11981,156 @@ class StartCodexSessionDialog extends StatefulWidget {
 }
 
 class _StartCodexSessionDialogState extends State<StartCodexSessionDialog> {
-  late final TextEditingController _prompt;
+  final _composerKey = GlobalKey<AgentComposerState>();
+  late final AgentPromptDraft _draft;
+  bool _expanded = false;
   AgentExecutionSettings get settings =>
       widget.settings ?? agentExecutionSettings;
   List<Map<String, dynamic>> selectedSkills = [];
-  late final FocusNode _promptFocusNode;
 
   @override
   void initState() {
     super.initState();
-    _prompt = TextEditingController(text: widget.initialPrompt);
-    _promptFocusNode = FocusNode();
+    _draft = widget.promptDraft ?? AgentPromptDraft(widget.initialPrompt);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) {
         return;
       }
-      _promptFocusNode.requestFocus();
+      _composerKey.currentState?.focus();
     });
   }
 
   @override
   void dispose() {
-    _prompt.dispose();
-    _promptFocusNode.dispose();
+    if (widget.promptDraft == null) _draft.dispose();
     super.dispose();
   }
 
-  void _submit() {
-    final prompt = _prompt.text.trim();
-    if (prompt.isEmpty) {
-      return;
-    }
+  Future<bool> _submit(String prompt) async {
     settings.launchSkills = selectedSkills;
-    Navigator.of(context).pop(prompt);
+    final accepted =
+        await (widget.onSubmit?.call(prompt) ?? Future.value(true));
+    if (accepted) {
+      settings.launchSkills = [];
+      if (mounted) Navigator.of(context).pop(prompt);
+    }
+    return accepted;
   }
 
   @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Start Codex Session'),
-      scrollable: true,
-      content: SizedBox(
-        width: 640,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _prompt,
-              focusNode: _promptFocusNode,
-              autofocus: true,
-              minLines: 4,
-              maxLines: 8,
-              textInputAction: TextInputAction.newline,
-              decoration: const InputDecoration(
-                labelText: 'Initial prompt',
-                alignLabelWithHint: true,
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _draft,
+    builder: (context, _) => PopScope(
+      canPop: !_draft.submitting,
+      child: Dialog(
+        insetPadding: const EdgeInsets.all(24),
+        child: SizedBox(
+          width: 688,
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(child: Text('Start Codex Session')),
+                      IconButton(
+                        tooltip: _expanded
+                            ? 'Collapse prompt (⌘⇧F)'
+                            : 'Expand prompt (⌘⇧F)',
+                        onPressed: () => setState(() => _expanded = !_expanded),
+                        icon: Icon(
+                          _expanded
+                              ? Icons.close_fullscreen
+                              : Icons.open_in_full,
+                          size: 16,
+                        ),
+                        style: IconButton.styleFrom(
+                          minimumSize: const Size(28, 28),
+                          maximumSize: const Size(28, 28),
+                          padding: EdgeInsets.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: 640,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        AgentComposer(
+                          key: _composerKey,
+                          initialText: widget.initialPrompt,
+                          draft: _draft,
+                          executionSettings: settings,
+                          runtimeClient: widget.runtimeClient,
+                          projectId: widget.projectId,
+                          loadModels: widget.loadModels,
+                          isRemote: widget.isRemote,
+                          hasSession: false,
+                          isWorking: false,
+                          expanded: _expanded,
+                          onSubmit: _submit,
+                          onStop: () {},
+                          onEnlarge: () =>
+                              setState(() => _expanded = !_expanded),
+                          onEscape: () {
+                            if (_expanded) {
+                              setState(() => _expanded = false);
+                              return;
+                            }
+                            if (!_draft.submitting) Navigator.of(context).pop();
+                          },
+                        ),
+                        if (showUnfinishedFeatureControls &&
+                            widget.skillsController != null &&
+                            widget.projectId != null)
+                          SkillChips(
+                            skills: selectedSkills,
+                            onEdit: () async {
+                              final result = await showSkillPicker(
+                                context,
+                                widget.skillsController!,
+                                widget.projectId!,
+                                selectedSkills,
+                              );
+                              if (result != null && mounted) {
+                                setState(() {
+                                  selectedSkills = result;
+                                });
+                              }
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      if (showUnfinishedFeatureControls &&
+                          widget.onTask != null)
+                        TextButton(
+                          onPressed: _draft.submitting ? null : widget.onTask,
+                          child: const Text("Create / select task…"),
+                        ),
+                      TextButton(
+                        onPressed: _draft.submitting
+                            ? null
+                            : () => Navigator.of(context).pop(),
+                        child: const Text('Cancel'),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 12),
-            AgentExecutionControls(
-              settings: settings,
-              loadModels: widget.loadModels,
-            ),
-            if (showUnfinishedFeatureControls &&
-                widget.skillsController != null &&
-                widget.projectId != null)
-              SkillChips(
-                skills: selectedSkills,
-                onEdit: () async {
-                  final result = await showSkillPicker(
-                    context,
-                    widget.skillsController!,
-                    widget.projectId!,
-                    selectedSkills,
-                  );
-                  if (result != null && mounted) {
-                    setState(() {
-                      selectedSkills = result;
-                    });
-                  }
-                },
-              ),
-          ],
+          ),
         ),
       ),
-      actions: [
-        if (showUnfinishedFeatureControls && widget.onTask != null)
-          TextButton(
-            onPressed: widget.onTask,
-            child: const Text("Create / select task…"),
-          ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton.icon(
-          onPressed: _submit,
-          icon: const Icon(Icons.play_arrow),
-          label: const Text('Start'),
-        ),
-      ],
-    );
-  }
+    ),
+  );
 }

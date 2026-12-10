@@ -63,7 +63,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Ask for approval').last);
     await tester.pumpAndSettle();
-    await tester.tap(find.byType(DropdownButton<String?>));
+    await tester.tap(find.byType(AgentModelPicker));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Project model').last);
     await tester.pumpAndSettle();
@@ -197,7 +197,7 @@ void main() {
         find.byType(DropdownButton<AgentApprovalPreset>),
       );
       expect(approval.items!.first.enabled, isTrue);
-      expect(find.text('Applies next turn'), findsOneWidget);
+      expect(find.byTooltip('Changes apply next turn'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

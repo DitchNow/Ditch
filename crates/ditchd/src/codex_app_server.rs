@@ -85,6 +85,8 @@ pub struct SpawnedTurn {
 }
 
 pub struct Launch<'a> {
+    pub desktop_setup: Option<&'a crate::tool_integrations::Preparation>,
+    pub inference_provider: Option<&'a crate::ollama::ResolvedOllamaProvider>,
     pub restricted: bool,
     pub protected_roots: Vec<std::path::PathBuf>,
     pub remote: bool,
@@ -213,10 +215,52 @@ fn send_approval_response(
     write_message(writer, &json!({"id":pending.rpc_id,"result":result}))
 }
 
+// Check the actual thread response before tool discovery or turn/start. Missing
+// metadata is not confirmation. Never reflect returned values into diagnostics:
+// a remote server can put credentials or conversation content in those fields.
+fn verify_oss_thread_binding(result: &Value, provider: &str, model: &str) -> io::Result<()> {
+    for (paths, expected, label) in [
+        (
+            ["/thread/modelProvider", "/modelProvider"],
+            provider,
+            "provider",
+        ),
+        (["/model", "/thread/model"], model, "model"),
+    ] {
+        let mut confirmed = false;
+        for path in paths {
+            if let Some(actual) = result.pointer(path) {
+                if actual.as_str() != Some(expected) {
+                    return Err(io::Error::other(format!(
+                        "OSS inference binding: Codex returned a different or invalid {label}; no model turn was started"
+                    )));
+                }
+                confirmed = true;
+            }
+        }
+        if !confirmed {
+            return Err(io::Error::other(format!(
+                "OSS inference binding: Codex did not confirm the selected {label}; no model turn was started"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<SpawnedTurn> {
+    let desktop = if launch.inference_provider.is_some()
+        && launch.execution_profile.approval == ditch_core::AgentApprovalPreset::FullAccess
+        && !launch.remote && !launch.restricted {
+        launch.desktop_setup.and_then(crate::tool_integrations::Preparation::lease)
+    } else { None };
     let home = launch.codex_home.as_ref().map(std::path::Path::new);
-    let mut client =
-        crate::app_server_client::Client::open(launch.binary, launch.cwd, home, launch.on_spawn)?;
+    let mut client = crate::app_server_client::Client::open_with_provider(
+        launch.binary,
+        launch.cwd,
+        home,
+        launch.on_spawn,
+        launch.inference_provider,
+    )?;
     client.set_roots(launch.extra_roots)?;
     // Discovery must happen in the same process that will load the thread.
     if !launch.execution_profile.skills.is_empty() {
@@ -248,6 +292,61 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
         "sandbox":sandbox, "serviceName":"the_ditch",
         "config":{"features":{"multi_agent":false,"collab":false},"web_search":"live","tools":{"web_search":true},"sandbox_workspace_write":{"writable_roots":[launch.cwd],"exclude_slash_tmp":true,"exclude_tmpdir_env_var":true,"network_access":true}}
     });
+    let mut oss_policy = None;
+    if let Some(provider) = launch.inference_provider {
+        // Scope the OSS tool catalog to this child/thread; keep the original home
+        // and native thread identity so existing history remains resumable.
+        let config = client.call("config/read", json!({"includeLayers":false}))?;
+        if config["config"]["model_context_window"].as_u64()
+            != Some(u64::from(provider.context_window))
+            || config["config"]["model_auto_compact_token_limit"].as_u64()
+                != Some(u64::from(provider.context_window * 3 / 4))
+        {
+            return Err(io::Error::other(
+                "Codex did not accept the verified OSS context budget. Update Codex on this execution host before continuing.",
+            ));
+        }
+        let plugins = client.call(
+            "plugin/list",
+            json!({"cwds":[launch.cwd],"forceRefetch":false,"marketplaceKinds":["local"]}),
+        )?;
+        let policy = crate::oss_tool_policy::OssToolPolicy::discover(
+            &config["config"],
+            &plugins,
+            desktop.as_ref().map(|d| d.config()),
+        ).with_unavailable_reason(launch.desktop_setup.map(|s| s.reason()).unwrap_or("notPrepared"));
+        policy.apply_thread(&mut thread_params);
+        if desktop.as_ref().is_some_and(|d| d.verification_target.is_some()) {
+            crate::oss_tool_policy::apply_desktop_verification(&mut thread_params);
+        }
+        oss_policy = Some(policy);
+        let catalog = client.call(
+            "skills/list",
+            json!({"cwds":[launch.cwd],"forceReload":true}),
+        )?;
+        let mut disabled_skills = config["config"]["skills"]["config"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        disabled_skills.extend(
+            catalog["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|entry| entry["skills"].as_array().into_iter().flatten())
+                .filter_map(|skill| skill["path"].as_str())
+                .filter(|path| {
+                    !Path::new(path).starts_with(launch.cwd)
+                        && !launch
+                            .execution_profile
+                            .skills
+                            .iter()
+                            .any(|s| s.path == Path::new(path))
+                })
+                .map(|path| json!({"path":path,"enabled":false})),
+        );
+        thread_params["config"]["skills"]["config"] = json!(disabled_skills);
+    }
     if launch.restricted {
         let config = client.call("config/read", json!({"includeLayers":false}))?;
         let mut disabled = serde_json::Map::new();
@@ -312,13 +411,95 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
     if let Some(model) = launch.execution_profile.model.as_deref() {
         thread_params["model"] = json!(model);
     }
+    let expected_provider = launch.inference_provider.map(|p| p.endpoint.provider_key());
+    let secret = launch
+        .inference_provider
+        .and_then(|p| p.token.as_ref())
+        .map(|t| t.0.clone());
+    if let Some(provider) = &expected_provider {
+        thread_params["modelProvider"] = json!(provider);
+        // Ollama does not provide OpenAI's hosted web-search tool.
+        thread_params["config"]["web_search"] = json!("disabled");
+        thread_params["config"]["tools"]["web_search"] = json!(false);
+    }
     let method = if let Some(thread_id) = launch.resume_thread {
         thread_params["threadId"] = json!(thread_id);
         "thread/resume"
     } else {
         "thread/start"
     };
-    client.send(&json!({"id":THREAD_ID,"method":method,"params":thread_params}))?;
+    // Verify the named thread connection first. Codex's broad inventory query
+    // can launch a separate helper even when threadId is supplied.
+    let mut initial_response = if let Some(policy) = &oss_policy {
+        let result = client.call(method, thread_params)?;
+        let provider = launch
+            .inference_provider
+            .expect("OSS policy requires a provider");
+        verify_oss_thread_binding(&result, &provider.endpoint.provider_key(), &provider.model)?;
+        let thread = result["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Codex did not return an OSS thread ID"))?;
+        if let Some(desktop) = &desktop {
+            desktop.bind_thread(thread);
+        }
+        let discovery_deadline = Instant::now() + STARTUP_TIMEOUT;
+        let execution_adapter = if let Some(desktop) = &desktop {
+            policy.verify_thread_adapter(
+                &mut client,
+                thread,
+                discovery_deadline.saturating_duration_since(Instant::now()),
+            )?;
+            Some(desktop.authenticated_adapter()?)
+        } else { None };
+        let mut servers = Vec::new();
+        let mut cursor = Value::Null;
+        for page in 0..100 {
+            let inventory = client.call_timeout(
+                "mcpServerStatus/list",
+                json!({"threadId":thread,"cursor":cursor,"limit":100}),
+                discovery_deadline.saturating_duration_since(Instant::now()),
+            )?;
+            servers.extend(
+                inventory["data"]
+                    .as_array()
+                    .ok_or_else(|| io::Error::other("Codex did not return a thread tool inventory"))?
+                    .iter()
+                    .cloned(),
+            );
+            cursor = inventory["nextCursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+            if page == 99 {
+                return Err(io::Error::other("Codex tool inventory pagination did not finish"));
+            }
+        }
+        policy.verify_inventory(&servers)?;
+        if let (Some(desktop), Some(pid)) = (&desktop, execution_adapter) {
+            desktop.confirm_registered(pid)?;
+        }
+        let _ = events.send(Event::Diagnostic(format!("Ditch OSS turn setup {}", json!({
+            "agent_id": launch.agent_id,
+            "run_id": desktop.as_ref().map(|d| d.run_id),
+            "thread_id": thread,
+            "resumed": launch.resume_thread.is_some(),
+            "endpoint_id": provider.endpoint.id,
+            "model": provider.model,
+            "policy_version": crate::oss_tool_policy::POLICY_VERSION,
+            "desktop_state": launch.desktop_setup.map(|s| s.reason()).unwrap_or("notPrepared"),
+            "verification_target": desktop.as_ref().and_then(|d| d.verification_target).map(|t| t.bundle_identifier()),
+            "adapter_pid": execution_adapter,
+            "catalogue_verified": true,
+            "desktop_tools": desktop.as_ref().map(|_| ditch_core::tool_integrations::desktop_tool_schemas()
+                .into_iter().map(|t| t.0).collect::<Vec<_>>()).unwrap_or_default(),
+            "instructions_submitted": true,
+            "inference_delivery_verified": false,
+        }))));
+        Some(json!({"id":THREAD_ID,"result":result}).to_string())
+    } else {
+        client.send(&json!({"id":THREAD_ID,"method":method,"params":thread_params}))?;
+        None
+    };
     let child = client.child.take().unwrap();
     let writer = client.writer.take().expect("App Server input");
     let incoming = client.incoming.take().unwrap();
@@ -363,7 +544,7 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                 )));
                 break;
             }
-            let line = match incoming.recv_timeout(Duration::from_millis(100)) {
+            let line = match initial_response.take().map(|line| Ok(Ok(line))).unwrap_or_else(|| incoming.recv_timeout(Duration::from_millis(100))) {
                 Ok(Ok(line)) => line,
                 Ok(Err(error)) => {
                     let _ = reader_events.send(Event::Failed(error.to_string()));
@@ -383,6 +564,11 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                     continue;
                 }
             };
+            let line = if let Some(secret) = &secret {
+                line.replace(secret, "[redacted]")
+            } else {
+                line
+            };
             if let Ok(value) = serde_json::from_str::<Value>(&line) {
                 if !gate.accept(&value) {
                     continue;
@@ -394,6 +580,9 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                         .pointer("/result/thread/id")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    if let (Some(desktop), Some(thread)) = (&desktop, &thread_id) {
+                        desktop.bind_thread(thread);
+                    }
                 }
                 if let (Some(thread), Some(turn)) = (
                     thread_id.as_ref(),
@@ -403,6 +592,7 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                         .and_then(Value::as_str),
                 ) {
                     *reader_ids.lock().unwrap() = Some((thread.clone(), turn.to_owned()));
+                    if let Some(desktop) = &desktop { desktop.bind_turn(turn); }
                 }
                 if value.get("method").is_none()
                     && value.get("id").and_then(Value::as_str) == Some("ditch:interrupt")
@@ -432,7 +622,7 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                     deadline = Instant::now() + STARTUP_TIMEOUT;
                 }
             }
-            handle_line(
+            handle_line_with_policy(
                 &line,
                 &reader_writer,
                 &reader_pending,
@@ -446,8 +636,10 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                 approval_policy,
                 &sandbox_policy,
                 &skills,
+                oss_policy.as_ref(),
             );
         }
+        if let Some(desktop) = &desktop { desktop.drain(); }
         let _ = reader_events.send(Event::OutputClosed);
     });
 
@@ -543,6 +735,7 @@ pub fn execution_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn handle_line(
     line: &str,
     writer: &Weak<Mutex<ChildStdin>>,
@@ -557,6 +750,27 @@ fn handle_line(
     approval_policy: &str,
     sandbox_policy: &Value,
     skills: &[ditch_core::SkillBinding],
+) {
+    handle_line_with_policy(line, writer, pending, events, project_id, agent_id,
+        cwd, prompt, model, effort, approval_policy, sandbox_policy, skills, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_line_with_policy(
+    line: &str,
+    writer: &Weak<Mutex<ChildStdin>>,
+    pending: &Arc<Mutex<HashMap<Uuid, PendingApproval>>>,
+    events: &Sender<Event>,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    cwd: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    approval_policy: &str,
+    sandbox_policy: &Value,
+    skills: &[ditch_core::SkillBinding],
+    oss_policy: Option<&crate::oss_tool_policy::OssToolPolicy>,
 ) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         let text = line.trim();
@@ -637,6 +851,7 @@ fn handle_line(
         if let Some(effort) = effort {
             params["effort"] = Value::String(effort.to_owned());
         }
+        if let Some(policy) = oss_policy { policy.apply_turn(&mut params); }
         if let Err(error) = write_message(
             &writer,
             &json!({"id": TURN_ID, "method": "turn/start", "params": params}),
@@ -1357,6 +1572,8 @@ printf '%s\n' '{{"method":"turn/completed","params":{{"turn":{{"id":"turn_remote
         let (tx, rx) = mpsc::channel();
         let spawned = spawn_turn(
             Launch {
+                desktop_setup: None,
+                inference_provider: None,
                 restricted: false,
                 protected_roots: vec![],
                 remote: true,
@@ -1444,24 +1661,35 @@ printf '%s' '{"id":"ditch:thread","result":'
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         let (project_id, agent_id) = ids();
         let (tx, rx) = mpsc::channel();
-        let spawned = spawn_turn(Launch {
-            restricted: false,
-            protected_roots: vec![],
-            remote: false,
-            extra_roots: &[],
-            on_spawn: None,
-            binary: binary.to_str().unwrap(),
-            cwd: &root,
-            project_id,
-            agent_id,
-            prompt: "Continue",
-            resume_thread: Some("old-thread"),
-            execution_profile: &AgentExecutionProfile::default(),
-            codex_home: None,
-        }, tx).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Event::Failed("Codex App Server output ended in the middle of a message".into()));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Event::OutputClosed);
+        let spawned = spawn_turn(
+            Launch {
+                desktop_setup: None,
+                inference_provider: None,
+                restricted: false,
+                protected_roots: vec![],
+                remote: false,
+                extra_roots: &[],
+                on_spawn: None,
+                binary: binary.to_str().unwrap(),
+                cwd: &root,
+                project_id,
+                agent_id,
+                prompt: "Continue",
+                resume_thread: Some("old-thread"),
+                execution_profile: &AgentExecutionProfile::default(),
+                codex_home: None,
+            },
+            tx,
+        )
+        .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Failed("Codex App Server output ended in the middle of a message".into())
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::OutputClosed
+        );
         spawned.child.lock().unwrap().wait().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -1503,6 +1731,8 @@ printf '%s' '{"id":"ditch:thread","result":'
             let (tx, rx) = mpsc::channel();
             let spawned = spawn_turn(
                 Launch {
+                    desktop_setup: None,
+                    inference_provider: None,
                     binary: &binary,
                     cwd: Path::new(&root),
                     project_id: ProjectId::new(),

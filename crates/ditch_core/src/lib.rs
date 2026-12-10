@@ -131,6 +131,9 @@ pub enum AgentApprovalPreset {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub struct AgentExecutionProfile {
+    /// Inference identity; execution still belongs to Codex on the project host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_endpoint_id: Option<Uuid>,
     #[serde(default)]
     pub transport: AgentTransport,
     #[serde(default)]
@@ -140,6 +143,9 @@ pub struct AgentExecutionProfile {
     #[serde(default)]
     pub approval: AgentApprovalPreset,
 }
+
+pub mod ollama;
+pub mod tool_integrations;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub enum ProjectGitPolicy {
@@ -304,6 +310,9 @@ pub struct AgentRun {
     pub native_session_id: Option<String>,
     #[serde(default)]
     pub codex_title: Option<String>,
+    /// Local prompt-derived label while automatic naming is pending or unavailable.
+    #[serde(default)]
+    pub provisional_title: Option<String>,
     #[serde(default)]
     pub naming_failed: bool,
     #[serde(default)]

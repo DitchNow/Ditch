@@ -161,6 +161,7 @@ pub(super) fn recovery_agent(runtime: &mut RuntimeState) -> AgentId {
         pane_id: None,
         native_session_id: Some("saved-thread".into()),
         codex_title: None,
+        provisional_title: None,
         naming_failed: false,
         user_title: None,
         origin_codex_home: None,
@@ -424,6 +425,7 @@ fn removed_registered_project_cannot_fall_back_to_a_local_launch() {
     let runtime = Arc::new(Mutex::new(test_runtime()));
     let response = handle_request(
         ClientRequest::StartCodexSession {
+            turn_options: Default::default(),
             project_id: Some(ProjectId::new()),
             project_name: "removed remote".into(),
             project_root: "/tmp".into(),
@@ -552,6 +554,7 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
         let state = Arc::new(Mutex::new(runtime));
         let response = handle_request(
             ClientRequest::StartCodexSession {
+                turn_options: Default::default(),
                 project_id: Some(project.id),
                 project_name: project.name.clone(),
                 project_root: root.to_string_lossy().into_owned(),
@@ -668,6 +671,7 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
             assert_eq!(
                 handle_request(
                     ClientRequest::PromptAgent {
+                        turn_options: Default::default(),
                         agent_id: id,
                         prompt: prompt.into(),
                         execution_profile: AgentExecutionProfile {
