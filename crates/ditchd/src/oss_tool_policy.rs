@@ -239,6 +239,7 @@ for line in sys.stdin:
  if 'id' not in v:continue
  m=v['method'];p=v.get('params',{})
  if m=='initialize':r={}
+ elif m=='experimentalFeature/list':r={'data':[]}
  elif m=='config/read':r={'config':{'model_context_window':8192,'model_auto_compact_token_limit':6144,'plugins':{'unified-computer-use@openai-bundled':{'enabled':True}},'mcp_servers':{'external':{}}}}
  elif m=='plugin/list':r={'marketplaces':[]}
  elif m=='skills/list':r={'data':[]}

@@ -557,7 +557,7 @@ class _TranscriptHarness {
                 messages: messages,
                 viewport: viewport,
                 isWorking: working,
-                approvals: approvals,
+                interactions: approvals,
                 loadingOlder: loading,
                 hasOlderMessages: true,
                 onLoadOlder: () => loads++,

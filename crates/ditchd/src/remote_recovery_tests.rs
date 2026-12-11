@@ -693,6 +693,9 @@ def read(): return json.loads(sys.stdin.readline())
 def send(v): print(json.dumps(v), flush=True)
 initialize=read(); send({'id':initialize['id'],'result':{}})
 read(); request=read()
+assert request['method']=='experimentalFeature/list'
+send({'id':request['id'],'result':{'data':[{'name':'default_mode_request_user_input','stage':'underDevelopment'}]}})
+request=read()
 with open('requests.jsonl','a') as f: f.write(json.dumps(request)+'\n')
 assert request['method'] in ['thread/start','thread/resume']
 history=[]
@@ -986,5 +989,132 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
                 sandbox
             );
         }
+    }
+}
+
+#[test]
+fn local_and_remote_questions_validate_rejoin_and_resume_the_same_turn() {
+    for remote in [false, true] {
+        let mut runtime = test_runtime();
+        runtime.remote_runtime = remote;
+        let root = runtime.paths.data_dir.join("question-workspace");
+        fs::create_dir_all(&root).unwrap();
+        let binary = root.join("fake-codex");
+        fs::write(&binary, r#"#!/usr/bin/python3
+import json,sys,time,pathlib
+if '--version' in sys.argv: print('codex-cli 0.166.0');sys.exit(0)
+def read(): return json.loads(sys.stdin.readline())
+def send(v): print(json.dumps(v),flush=True)
+v=read();send({'id':v['id'],'result':{}})
+read()
+v=read();assert v['method']=='experimentalFeature/list'
+send({'id':v['id'],'result':{'data':[],'nextCursor':'second-page'}})
+v=read();assert v['params']['cursor']=='second-page'
+send({'id':v['id'],'result':{'data':[{'name':'default_mode_request_user_input','stage':'underDevelopment'}]}})
+v=read();assert v['params']['config']['features']['default_mode_request_user_input'] is True
+send({'id':v['id'],'result':{'thread':{'id':'question-thread'}}})
+v=read();send({'id':v['id'],'result':{'turn':{'id':'question-turn'}}})
+send({'method':'turn/started','params':{'turn':{'id':'question-turn'}}})
+send({'id':'native-question','method':'item/tool/requestUserInput','params':{
+ 'threadId':'question-thread','turnId':'question-turn','itemId':'question-item','questions':[
+ {'id':'choice','header':'Result','question':'What happens when you submit?','isOther':True,'options':[
+ {'label':'Error','description':'The form shows an error'},{'label':'No email','description':'Success but no email arrives'},
+ {'label':'Anti-bot','description':'Verification does not complete'}]},
+ {'id':'details','header':'Details','question':'Any details?','options':None}]}})
+answer=read()
+assert answer['id']=='native-question'
+assert answer['result']['answers']=={'choice':{'answers':['No email']},'details':{'answers':['Only on mobile']}}
+pathlib.Path('answer.json').write_text(json.dumps(answer))
+time.sleep(0.3)
+send({'method':'serverRequest/resolved','params':{'threadId':'question-thread','requestId':'native-question'}})
+send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'done','text':'Continuing with your answer'}}})
+send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
+time.sleep(0.1)
+"#).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        runtime.codex_binary = Some(binary.to_string_lossy().into_owned());
+        let mut project = Project::new("Questions", &root);
+        project.git_policy = ProjectGitPolicy::AllowOutsideGit;
+        runtime.store.upsert_project(&project).unwrap();
+        runtime.projects.insert(project.root_key(), project.clone());
+        let state = Arc::new(Mutex::new(runtime));
+        let response = handle_request(
+            ClientRequest::StartCodexSession {
+                turn_options: Default::default(),
+                project_id: Some(project.id),
+                project_name: project.name.clone(),
+                project_root: root.to_string_lossy().into(),
+                prompt: "Diagnose the form".into(),
+                mode: CodexLaunchMode::Exec,
+                execution_profile: AgentExecutionProfile::default(),
+            },
+            state.clone(),
+        );
+        let ServerResponse::AgentStarted(run) = response else {
+            panic!("{response:?}");
+        };
+        wait_for_session(&state, |s| s.pending_permissions.len() == 1);
+        let id = *state
+            .lock()
+            .unwrap()
+            .pending_permissions
+            .keys()
+            .next()
+            .unwrap();
+        let was_unconfined = state.lock().unwrap().writer_leases[&run.id].unconfined;
+        assert!(matches!(respond_permission_for_target(state.clone(), id,
+            codex_app_server::PermissionDecision::ApproveOnce), ServerResponse::Error(e) if e.code == "invalid_answers"));
+        assert_eq!(
+            state.lock().unwrap().writer_leases[&run.id].unconfined,
+            was_unconfined
+        );
+        assert!(
+            matches!(answer_agent_questions(state.clone(), id, Default::default()),
+            ServerResponse::Error(e) if e.code == "invalid_answers")
+        );
+        assert!(!state.lock().unwrap().pending_permissions[&id].response_pending);
+        let answers = std::collections::BTreeMap::from([
+            ("choice".into(), vec!["No email".into()]),
+            ("details".into(), vec!["Only on mobile".into()]),
+        ]);
+        assert_eq!(
+            answer_agent_questions(state.clone(), id, answers.clone()),
+            ServerResponse::Accepted
+        );
+        assert_eq!(
+            answer_agent_questions(state.clone(), id, answers),
+            ServerResponse::Accepted
+        );
+        let ServerResponse::AgentRejoined { permissions, .. } = handle_request(
+            ClientRequest::RejoinAgent {
+                agent_id: run.id,
+                after_sequence: 0,
+                pending_turn_ids: vec![],
+            },
+            state.clone(),
+        ) else {
+            panic!("rejoin failed");
+        };
+        assert!(
+            permissions
+                .iter()
+                .any(|p| p.id == id && p.response_pending && p.questions.len() == 2)
+        );
+        wait_for_session(&state, |s| {
+            s.agents[&run.id].run.state == AgentState::Completed
+        });
+        assert!(state.lock().unwrap().pending_permissions.is_empty());
+        assert!(
+            state.lock().unwrap().agents[&run.id]
+                .messages
+                .iter()
+                .any(|m| m.text == "Continuing with your answer")
+        );
+        assert!(
+            matches!(answer_agent_questions(state.clone(), id, Default::default()),
+            ServerResponse::Error(e) if e.code == "permission_not_found")
+        );
+        assert!(root.join("answer.json").exists());
+        wait_for_session(&state, |s| !s.children.contains_key(&run.id));
     }
 }

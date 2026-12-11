@@ -679,6 +679,7 @@ for line in sys.stdin:
  r=json.loads(line); method=r['method']
  if method=='initialized': continue
  if method=='initialize': result={}
+ elif method=='experimentalFeature/list': result={'data':[]}
  elif method=='config/read': result={'config':{'model_context_window':65536,'model_auto_compact_token_limit':49152,'skills':{'config':[{'name':'already-disabled','enabled':False}]},'mcp_servers':{'large_catalog':{'enabled':True}}}}
  elif method=='plugin/list': result={'marketplaces':[]}
  elif method=='mcpServerStatus/list': result={'data':[],'nextCursor':None}

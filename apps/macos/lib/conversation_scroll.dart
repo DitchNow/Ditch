@@ -83,7 +83,7 @@ class ConversationViewportController extends ChangeNotifier {
         .where(
           (item) =>
               !_knownItemIds.contains(item.identity) &&
-              (item.approval != null ||
+              (item.interaction != null ||
                   liveMessageIds.contains(item.message?.identity) ||
                   item.toolMessages.any(
                     (message) => liveMessageIds.contains(message.identity),

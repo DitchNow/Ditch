@@ -8,6 +8,9 @@ import 'package:the_ditch/main.dart';
 import 'package:the_ditch/data/runtime_models.dart';
 import 'package:the_ditch/design_system/ditch_theme.dart';
 import 'package:xterm/xterm.dart';
+import 'package:the_ditch/widgets/inline_question.dart';
+
+import 'agent_interactions_controller_test.dart' show questionRequest;
 
 class _UnavailableRuntime extends DitchRuntimeClient {
   int statusRequests = 0;
@@ -72,6 +75,45 @@ class _ConnectedRuntime extends DitchRuntimeClient {
 
   @override
   Future<Map<String, dynamic>> request(Object body) async => {};
+}
+
+class _QuestionsRuntime extends _ConnectedRuntime {
+  final answers = <Map<String, dynamic>>[];
+  final snapshotBody = <String, dynamic>{
+    'event_epoch': 'questions',
+    'event_sequence': 1,
+    'projects': [
+      {'id': 'project', 'name': 'Fixture', 'root': '/tmp/fixture'},
+    ],
+    'agents': [
+      {
+        'id': 'agent',
+        'project_id': 'project',
+        'state': 'AwaitingApproval',
+        'user_title': 'Question fixture',
+        'can_stop': true,
+        'started_at': '2026-01-01T00:00:00Z',
+        'updated_at': '2026-01-01T00:00:00Z',
+      },
+    ],
+    'attention': [],
+    'permissions': [],
+  };
+
+  @override
+  Future<Map<String, dynamic>> snapshot() async => {'Snapshot': snapshotBody};
+
+  @override
+  Future<Map<String, dynamic>> request(Object body) async {
+    if (body is Map && body['AnswerAgentQuestions'] is Map) {
+      answers.add(Map<String, dynamic>.from(body['AnswerAgentQuestions']));
+      return {'Accepted': true};
+    }
+    if (body is Map && body.containsKey('RejoinAgent')) {
+      throw const DitchRuntimeException('history_unavailable', 'History unavailable');
+    }
+    return {};
+  }
 }
 
 class _TerminalRuntime extends _ConnectedRuntime {
@@ -143,6 +185,96 @@ class _TerminalRuntime extends _ConnectedRuntime {
 }
 
 void main() {
+  testWidgets(
+    'runtime questions stay inline through snapshots and confirmation',
+    (tester) async {
+      const channel = MethodChannel('the_ditch/application');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'runtimeAvailable' ? true : null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+      tester.view.physicalSize = const Size(1400, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final client = _QuestionsRuntime();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: DitchTheme.dark(),
+          home: CommandCenterScreen(
+            runtimeClient: client,
+            deploymentEnvironment: 'staging',
+          ),
+        ),
+      );
+      await tester.pump();
+      client.streams.single.add({'event': 'Heartbeat'});
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('agent-header-agent')));
+      await tester.pump(const Duration(milliseconds: 300));
+      client.streams.single.add({
+        'epoch': 'questions',
+        'sequence': 2,
+        'event': {'PermissionRequested': questionRequest()},
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.byType(InlineQuestionCard), findsOneWidget);
+      expect(find.text('Waiting for your answer'), findsOneWidget);
+      await tester.tap(find.text('Success, but no email arrives'));
+      await tester.pump();
+      expect(client.answers, isEmpty);
+      client.snapshotBody['event_sequence'] = 3;
+      client.snapshotBody['permissions'] = [questionRequest()];
+      client.streams.single.add({
+        'event': {'SnapshotReplaced': client.snapshotBody},
+      });
+      await tester.pump();
+      expect(
+        tester
+            .widget<InlineQuestionCard>(find.byType(InlineQuestionCard))
+            .interaction
+            .answerFor('choice'),
+        'Success, but no email arrives',
+      );
+      await tester.tap(find.text('Send answer'));
+      await tester.pump();
+      expect(client.answers, [
+        {
+          'request_id': 'request',
+          'answers': {
+            'choice': ['Success, but no email arrives'],
+          },
+        },
+      ]);
+      expect(
+        find.text('Waiting for Codex to confirm your answer.'),
+        findsOneWidget,
+      );
+      client.streams.single.add({
+        'epoch': 'questions',
+        'sequence': 4,
+        'event': {
+          'PermissionResolved': {'request_id': 'request'},
+        },
+      });
+      await tester.pump();
+      expect(find.text('Resolved'), findsOneWidget);
+      expect(find.text('Send answer'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(client.streams.single.close());
+    },
+  );
+
   testWidgets(
     'background snapshots preserve the mounted terminal and restart rejects old-session output',
     (tester) async {

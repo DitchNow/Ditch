@@ -38,6 +38,9 @@ import 'data/runtime_models.dart';
 import 'data/runtime_transport.dart';
 import 'design_system/ditch_theme.dart';
 import 'widgets/inline_approval.dart';
+import 'widgets/inline_question.dart';
+import 'application/agent_interactions_controller.dart';
+import 'data/agent_interaction_models.dart';
 
 export 'data/runtime_transport.dart'
     show DitchRuntimeException, parseRuntimeResponseLine;
@@ -833,7 +836,7 @@ class AgentSession {
   bool canStop;
   DateTime updatedAt;
   final List<AgentChatMessage> messages;
-  final List<InlineApproval> approvals = [];
+  List<AgentInteraction> interactions = const [];
   bool messagesLoaded;
   bool messagesLoading;
   bool hasOlderMessages;
@@ -1118,16 +1121,18 @@ class AgentChatMessage {
 int _nextChatMessageIdentity = 1;
 
 class ConversationItem {
-  ConversationItem.approval(InlineApproval approval)
+  ConversationItem.interaction(AgentInteraction interaction)
     : this._(
-        identity: 'approval:${approval.id}',
+        identity: 'interaction:${interaction.id}',
         message: null,
-        approval: approval,
+        interaction: interaction,
         toolMessages: const [],
         isActiveToolGroup: false,
       );
   DateTime get createdAt =>
-      approval?.createdAt ?? message?.createdAt ?? toolMessages.first.createdAt;
+      interaction?.createdAt ??
+      message?.createdAt ??
+      toolMessages.first.createdAt;
 
   ConversationItem.message(AgentChatMessage message)
     : this._(
@@ -1151,14 +1156,14 @@ class ConversationItem {
   const ConversationItem._({
     required this.identity,
     required this.message,
-    this.approval,
+    this.interaction,
     required this.toolMessages,
     required this.isActiveToolGroup,
   });
 
   final String identity;
   final AgentChatMessage? message;
-  final InlineApproval? approval;
+  final AgentInteraction? interaction;
   final List<AgentChatMessage> toolMessages;
   final bool isActiveToolGroup;
 
@@ -1234,7 +1239,11 @@ List<AttentionEvent> attentionForProject(
       .toList();
 }
 
-class DitchRuntimeClient implements ProjectCloneClient, ProjectTerminalClient {
+class DitchRuntimeClient
+    implements
+        ProjectCloneClient,
+        ProjectTerminalClient,
+        AgentInteractionClient {
   DitchRuntimeClient({
     String? socketPath,
     String deploymentEnvironment = ditchDeploymentEnvironment,
@@ -1813,6 +1822,35 @@ class DitchRuntimeClient implements ProjectCloneClient, ProjectTerminalClient {
     });
   }
 
+  @override
+  Future<void> answerQuestions(
+    String requestId,
+    Map<String, List<String>> answers,
+  ) async {
+    final response = await request({
+      'AnswerAgentQuestions': {'request_id': requestId, 'answers': answers},
+    });
+    if (response['Accepted'] != true) {
+      throw const FormatException('Missing answer acknowledgement');
+    }
+  }
+
+  @override
+  Future<void> respondToApproval(
+    String requestId,
+    ApprovalChoice choice,
+  ) async {
+    final response = choice == ApprovalChoice.cancel
+        ? await denyPermission(requestId)
+        : await approvePermission(
+            requestId,
+            forSession: choice == ApprovalChoice.session,
+          );
+    if (response['Accepted'] != true) {
+      throw const FormatException('Missing approval acknowledgement');
+    }
+  }
+
   Future<Map<String, dynamic>> dismissAttention(String attentionId) {
     return request({
       'DismissAttention': {'attention_id': attentionId},
@@ -2097,19 +2135,23 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   bool _runtimeSubscriptionReady = false;
   final Map<String, ProjectFilesState> _projectFiles = {};
   final Map<String, String> _remoteHostStatus = {};
-  final List<Map<String, dynamic>> _permissionQueue = [];
+  late final _interactions = AgentInteractionsController(
+    client: _runtimeClient,
+    refresh: () async {
+      final snapshot = await _runtimeClient.snapshot();
+      if (mounted) _hydrateRuntimeSnapshot(snapshot);
+    },
+    isAvailable: (request) =>
+        _presentation.value.connection == RuntimeConnectionPhase.connected &&
+        _interactionHostOnline(request),
+  );
   final Set<String> _pendingMessageRefresh = {};
-  final Set<String> _pendingPermissionIds = {};
-  final Map<String, InlineApproval> _inlineApprovals = {};
   final Map<String, AgentExecutionSettings> _projectExecutionSettings = {};
   AgentExecutionSettings _settingsForProject(String? id) =>
       _projectExecutionSettings.putIfAbsent(
         id ?? _selectedProject.path,
         AgentExecutionSettings.new,
       );
-  bool _showingPermission = false;
-  String? _activePermissionId;
-  BuildContext? _activePermissionContext;
 
   StreamSubscription<Map<String, dynamic>>? _runtimeEvents;
   late final _productUpdates =
@@ -3264,7 +3306,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
           session.messages
             ..clear()
             ..addAll(existing.messages);
-          session.approvals.addAll(existing.approvals);
+          session.interactions = existing.interactions;
           if (session.isActive) {
             session.streamingText = existing.streamingText;
             session.streamingCreatedAt = existing.streamingCreatedAt;
@@ -3385,32 +3427,14 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     }
     final permissionsJson = snapshot['permissions'];
     if (permissionsJson is List) {
-      final liveIds = permissionsJson
-          .whereType<Map>()
-          .map((request) => request['id']?.toString())
-          .toSet();
-      for (final approval in _inlineApprovals.values) {
-        final project = _projects
-            .where((p) => p.id == approval.request['project_id'])
-            .firstOrNull;
-        final authoritative =
-            project?.isRemote != true ||
-            _remoteHostStatus[project?.sshHostAlias] == 'online';
-        if (authoritative && !liveIds.contains(approval.id)) approval.resolve();
-      }
-      _pendingPermissionIds.removeWhere((id) => !liveIds.contains(id));
-      _permissionQueue.removeWhere(
-        (request) => !liveIds.contains(request['id']?.toString()),
+      _interactions.reconcile(
+        permissionsJson,
+        epoch: snapshot['event_epoch']?.toString(),
+        sequence: (snapshot['event_sequence'] as num?)?.toInt() ?? 0,
+        authoritative: _interactionHostOnline,
       );
-      if (_activePermissionId != null &&
-          !liveIds.contains(_activePermissionId)) {
-        final dialog = _activePermissionContext;
-        if (dialog != null && dialog.mounted) Navigator.of(dialog).pop();
-      }
-      for (final request in permissionsJson) {
-        _enqueueRemotePermission(request);
-      }
     }
+    _syncInteractions();
     _scheduleStatusBarUpdate();
     final pendingTarget = _pendingNotificationTarget;
     if (pendingTarget != null) {
@@ -3453,6 +3477,8 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     _selectedProjectKey = _projects.isEmpty
         ? null
         : _projectKey(_projects.first);
+    _interactions.addListener(_syncInteractions);
+    _presentation.addListener(_interactions.availabilityChanged);
     _configureNativeNavigation();
     _scheduleStatusBarUpdate();
     unawaited(_loadPaneWidths());
@@ -3467,6 +3493,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     _applicationChannel.setMethodCallHandler(null);
     _tasks.dispose();
     _projectSidebar.dispose();
+    _presentation.removeListener(_interactions.availabilityChanged);
+    _interactions.removeListener(_syncInteractions);
+    _interactions.dispose();
     _presentation.dispose();
     _runtimeConnectionAttempt++;
     _runtimeReconnectTimer?.cancel();
@@ -3845,6 +3874,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       for (final id in removedSessionIds) {
         _composerKeys.remove(id);
         _promptDrafts.removeAgent(id);
+        _interactions.removeAgent(id);
       }
       if (removedSessionIds.contains(_expandedAgentLocalId)) {
         _expandedAgentLocalId = null;
@@ -4559,6 +4589,12 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       return;
     }
 
+    _interactions.applyEvent(
+      eventBody,
+      epoch: envelopeBody['epoch']?.toString(),
+      sequence: (envelopeBody['sequence'] as num?)?.toInt(),
+    );
+
     final remoteRestart = eventBody['RemoteRuntimeRestarted'];
     if (remoteRestart is Map) {
       final alias = remoteRestart['alias']?.toString();
@@ -4642,19 +4678,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       return;
     }
 
-    final resolved = eventBody['PermissionResolved'];
-    if (resolved is Map) {
-      final id = resolved['request_id']?.toString();
-      _inlineApprovals[id]?.resolve();
-      _pendingPermissionIds.remove(id);
-      _permissionQueue.removeWhere(
-        (request) => request['id']?.toString() == id,
-      );
-      if (_activePermissionId == id && _activePermissionContext != null) {
-        Navigator.of(_activePermissionContext!).pop();
-      }
-      return;
-    }
+    if (eventBody.containsKey('PermissionResolved')) return;
     final agentChanged = eventBody['AgentChanged'];
     if (agentChanged != null) {
       final incoming = _agentSessionFromRuntime(agentChanged, const []);
@@ -4664,6 +4688,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       setState(() {
         reconcileAgentSession(_agentSessions, incoming);
       });
+      _syncInteractions();
       final updated = _agentSessionByLocalId(incoming.localId);
       if (updated != null &&
           _projects.any(
@@ -4684,6 +4709,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
           _agentSessions.removeWhere((session) => session.localId == id);
           _composerKeys.remove(id);
           _promptDrafts.removeAgent(id);
+          _interactions.removeAgent(id);
           _attention.removeWhere((event) => event.sessionLocalId == id);
           if (_expandedAgentLocalId == id) _expandedAgentLocalId = null;
           if (_focusedAgentLocalId == id) _focusedAgentLocalId = null;
@@ -4772,11 +4798,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       return;
     }
 
-    final permissionRequested = eventBody['PermissionRequested'];
-    if (permissionRequested is Map) {
-      _enqueueRemotePermission(permissionRequested);
-      return;
-    }
+    if (eventBody.containsKey('PermissionRequested')) return;
 
     final bell = eventBody['Bell'];
     if (bell is Map<String, dynamic>) {
@@ -4790,186 +4812,24 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     }
   }
 
-  void _enqueueRemotePermission(Object? value) {
-    if (value is! Map) return;
-    final request = Map<String, dynamic>.from(value);
-    final requestId = request['id']?.toString();
-    final projectId = request['project_id']?.toString();
-    final agentId = _agentIdToString(request['agent_id']);
-    final session = agentId == null ? null : _agentSessionByLocalId(agentId);
-    if (requestId == null ||
-        session == null ||
-        session.projectId != projectId) {
-      return;
-    }
-    final questions = request['questions'];
-    if (questions is! List || questions.isEmpty) {
-      final approval = _inlineApprovals.putIfAbsent(
-        requestId,
-        () => InlineApproval(
-          request: request,
-          isAvailable: () {
-            if (_presentation.value.connection !=
-                RuntimeConnectionPhase.connected) {
-              return false;
-            }
-            final project = _projects
-                .where((project) => project.id == projectId)
-                .firstOrNull;
-            return project != null &&
-                (!project.isRemote ||
-                    _remoteHostStatus[project.sshHostAlias] == 'online');
-          },
-          respond: (choice) async {
-            final response = choice == ApprovalChoice.cancel
-                ? await _runtimeClient.denyPermission(requestId)
-                : await _runtimeClient.approvePermission(
-                    requestId,
-                    forSession: choice == ApprovalChoice.session,
-                  );
-            if (response['Accepted'] != true) {
-              throw const FormatException('Missing approval acknowledgement');
-            }
-          },
-          refresh: () async {
-            final snapshot = await _runtimeClient.snapshot();
-            if (mounted) _hydrateRuntimeSnapshot(snapshot);
-          },
-        ),
-      );
-      approval.updateRequest(request);
-      if (!session.approvals.contains(approval)) {
-        setState(() => session.approvals.add(approval));
-      }
-      return;
-    }
-    if (request['response_pending'] == true) return;
-    if (!_pendingPermissionIds.add(requestId)) return;
-    _permissionQueue.add(request);
-    unawaited(_showNextRemotePermission());
+  bool _interactionHostOnline(AgentInteractionRequest request) {
+    final project = _projects
+        .where((p) => p.id == request.projectId)
+        .firstOrNull;
+    return project != null &&
+        (!project.isRemote ||
+            _remoteHostStatus[project.sshHostAlias] == 'online');
   }
 
-  Future<void> _showNextRemotePermission() async {
-    if (_showingPermission || _permissionQueue.isEmpty || !mounted) return;
-    _showingPermission = true;
-    try {
-      while (_permissionQueue.isNotEmpty && mounted) {
-        final request = _permissionQueue.removeAt(0);
-        final requestId = request['id']?.toString();
-        if (requestId == null) continue;
-        if (!mounted) break;
-        final questions = request['questions'];
-        if (questions is List && questions.isNotEmpty) {
-          final fields = {
-            for (final q in questions.whereType<Map>())
-              q['id'].toString(): TextEditingController(),
-          };
-          _activePermissionId = requestId;
-          final answers = await showDialog<Map<String, List<String>>>(
-            context: context,
-            barrierDismissible: false,
-            builder: (dialogContext) {
-              _activePermissionContext = dialogContext;
-              return AlertDialog(
-                title: const Text('Agent needs your answer'),
-                content: SizedBox(
-                  width: 560,
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (final question in questions.whereType<Map>()) ...[
-                          Text(question['question']?.toString() ?? ''),
-                          if (question['options'] is List)
-                            Wrap(
-                              spacing: 8,
-                              children: [
-                                for (final option
-                                    in (question['options'] as List)
-                                        .whereType<Map>())
-                                  ActionChip(
-                                    label: Text(
-                                      option['label']?.toString() ?? '',
-                                    ),
-                                    onPressed: () =>
-                                        fields[question['id'].toString()]!
-                                                .text =
-                                            option['label']?.toString() ?? '',
-                                  ),
-                              ],
-                            ),
-                          TextField(
-                            controller: fields[question['id'].toString()],
-                            obscureText: question['isSecret'] == true,
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-                actions: [
-                  FilledButton(
-                    onPressed: () {
-                      if (fields.values.every(
-                        (field) => field.text.trim().isNotEmpty,
-                      )) {
-                        Navigator.pop(dialogContext, {
-                          for (final entry in fields.entries)
-                            entry.key: [entry.value.text.trim()],
-                        });
-                      }
-                    },
-                    child: const Text('Send answers'),
-                  ),
-                ],
-              );
-            },
-          );
-          _activePermissionContext = null;
-          _activePermissionId = null;
-          if (answers != null && _pendingPermissionIds.contains(requestId)) {
-            try {
-              await _runtimeClient.request({
-                'AnswerAgentQuestions': {
-                  'request_id': requestId,
-                  'answers': answers,
-                },
-              });
-            } on Object catch (error) {
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('Could not confirm answers: $error'),
-                    action: SnackBarAction(
-                      label: 'Check status',
-                      onPressed: () async {
-                        try {
-                          final snapshot = await _runtimeClient.snapshot();
-                          if (mounted) _hydrateRuntimeSnapshot(snapshot);
-                        } on Object {
-                          /* Keep the request available for reconnect. */
-                        }
-                      },
-                    ),
-                  ),
-                );
-              }
-            }
-          }
-          for (final field in fields.values) {
-            field.dispose();
-          }
-          _pendingPermissionIds.remove(requestId);
-          continue;
-        }
+  void _syncInteractions() {
+    if (!mounted) return;
+    setState(() {
+      for (final session in _agentSessions) {
+        session.interactions = List.unmodifiable(
+          _interactions.forAgent(session.projectId ?? '', session.localId),
+        );
       }
-    } finally {
-      _showingPermission = false;
-      if (_permissionQueue.isNotEmpty && mounted) {
-        unawaited(_showNextRemotePermission());
-      }
-    }
+    });
   }
 
   AgentSession? _agentSessionFromRuntime(
@@ -5217,7 +5077,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         target.messagesLoaded = true;
       });
       for (final request in page['permissions'] as List? ?? const []) {
-        _enqueueRemotePermission(request);
+        if (request is Map) {
+          _interactions.upsert(Map<String, dynamic>.from(request));
+        }
       }
       final hasMoreMessages = page['has_more'] == true;
       if (!hasMoreMessages && pendingOffset == pendingTurnIds.length) return;
@@ -9002,7 +8864,7 @@ class ExpandableAgentPanel extends StatelessWidget {
         Widget buildChatPanel() => AgentChatPanel(
           conversationId: session.localId,
           executionSettings: session.executionSettings,
-          approvals: session.approvals,
+          interactions: session.interactions,
           turnTimings: session.turnTimings,
           messages: [
             ...session.messages,
@@ -9170,7 +9032,7 @@ class AgentChatPanel extends StatelessWidget {
     required this.conversationId,
     required this.messages,
     this.turnTimings = const {},
-    this.approvals = const [],
+    this.interactions = const [],
     required this.viewport,
     required this.enlarged,
     required this.composerKey,
@@ -9196,7 +9058,7 @@ class AgentChatPanel extends StatelessWidget {
   final String conversationId;
   final List<AgentChatMessage> messages;
   final Map<String, AgentTurnTiming> turnTimings;
-  final List<InlineApproval> approvals;
+  final List<AgentInteraction> interactions;
   final ConversationViewportController viewport;
   final bool enlarged;
   final GlobalKey<AgentComposerState> composerKey;
@@ -9245,7 +9107,10 @@ class AgentChatPanel extends StatelessWidget {
     );
     final footer = <Widget>[
       const Divider(height: 1),
-      ThinkingStatusStrip(visible: isWorking),
+      AgentInteractionStatusStrip(
+        interactions: interactions,
+        working: ThinkingStatusStrip(visible: isWorking),
+      ),
       if (disabledMessage != null)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -9282,7 +9147,7 @@ class AgentChatPanel extends StatelessWidget {
               key: ValueKey('conversation-$conversationId'),
               messages: messages,
               turnTimings: turnTimings,
-              approvals: approvals,
+              interactions: interactions,
               isWorking: isWorking,
               viewport: viewport,
               ready: messagesReady,
@@ -9306,7 +9171,7 @@ class ConversationTranscript extends StatefulWidget {
   const ConversationTranscript({
     required this.messages,
     this.turnTimings = const {},
-    this.approvals = const [],
+    this.interactions = const [],
     required this.viewport,
     this.isWorking = false,
     this.ready = true,
@@ -9320,7 +9185,7 @@ class ConversationTranscript extends StatefulWidget {
 
   final List<AgentChatMessage> messages;
   final Map<String, AgentTurnTiming> turnTimings;
-  final List<InlineApproval> approvals;
+  final List<AgentInteraction> interactions;
   final ConversationViewportController viewport;
   final bool isWorking;
   final bool ready;
@@ -9335,7 +9200,7 @@ class ConversationTranscript extends StatefulWidget {
 }
 
 class _ConversationTranscriptState extends State<ConversationTranscript> {
-  bool get _canRender => widget.ready || widget.approvals.isNotEmpty;
+  bool get _canRender => widget.ready || widget.interactions.isNotEmpty;
   List<ConversationItem> _items = const [];
   final Map<String, GlobalKey> _anchorKeys = {};
   List<_ConversationAnchor> _anchors = const [];
@@ -9451,7 +9316,7 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
     }
     if (_canRender) {
       _synchronizeItems();
-      if (!oldWidget.ready && oldWidget.approvals.isEmpty) {
+      if (!oldWidget.ready && oldWidget.interactions.isEmpty) {
         widget.viewport.attach(onInitialPositioned: widget.onInitialPositioned);
       }
     }
@@ -9463,13 +9328,13 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
       isWorking: widget.isWorking,
       previousItems: widget.viewport._items,
     );
-    for (final approval in widget.approvals) {
+    for (final interaction in widget.interactions) {
       final index = items.indexWhere(
-        (item) => item.createdAt.isAfter(approval.createdAt),
+        (item) => item.createdAt.isAfter(interaction.createdAt),
       );
       items.insert(
         index < 0 ? items.length : index,
-        ConversationItem.approval(approval),
+        ConversationItem.interaction(interaction),
       );
     }
     _items = List.unmodifiable(items);
@@ -9503,7 +9368,8 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
         widget.hasOlderMessages ||
         widget.loadingOlder ||
         widget.historyError != null;
-    final showEmptyState = widget.messages.isEmpty && widget.approvals.isEmpty;
+    final showEmptyState =
+        widget.messages.isEmpty && widget.interactions.isEmpty;
     final items = _items;
     final indices = <String, int>{
       for (var i = 0; i < items.length; i++)
@@ -9571,8 +9437,12 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
                   key: ValueKey(item.identity),
                   child: _ConversationAnchorMarker(
                     key: _anchorKey(item.identity),
-                    child: item.approval != null
-                        ? InlineApprovalCard(approval: item.approval!)
+                    child: item.interaction != null
+                        ? (item.interaction!.isQuestion
+                              ? InlineQuestionCard(
+                                  interaction: item.interaction!,
+                                )
+                              : InlineApprovalCard(approval: item.interaction!))
                         : item.isToolGroup
                         ? ToolActivityGroup(
                             messages: item.toolMessages,

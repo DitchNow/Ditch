@@ -101,7 +101,7 @@ void main() {
         home: Scaffold(
           body: ConversationTranscript(
             messages: const [],
-            approvals: [request],
+            interactions: [request],
             viewport: viewport,
             ready: false,
             historyError: 'History unavailable',
@@ -182,7 +182,7 @@ void main() {
           home: Scaffold(
             body: ConversationTranscript(
               messages: const [],
-              approvals: [first],
+              interactions: [first],
               viewport: viewport,
             ),
           ),
