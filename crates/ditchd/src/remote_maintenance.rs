@@ -2,26 +2,26 @@
 // The maintenance exit deliberately does not use shutdown_runtime: that path
 // cancels work and kills agent process groups.
 impl RuntimeState {
+    fn remove_project_terminal(&mut self, id: Uuid) -> Option<ProjectTerminalRecord> {
+        let terminal = self.terminals.remove(&id)?;
+        terminal.writer.cancel();
+        if self.terminal_by_project.get(&terminal.descriptor.project_id) == Some(&id) {
+            self.terminal_by_project.remove(&terminal.descriptor.project_id);
+        }
+        self.broadcast(ServerEvent::ProjectTerminalExited { terminal_id: id });
+        Some(terminal)
+    }
+
     fn reap_project_terminals(&mut self) {
         let exited: Vec<_> = self
             .terminals
             .iter_mut()
             .filter_map(|(id, terminal)| {
-                matches!(terminal.child.try_wait(), Ok(Some(_))).then_some(*id)
+                (terminal.output_done.load(Ordering::Acquire) && matches!(terminal.child.try_wait(), Ok(Some(_)))).then_some(*id)
             })
             .collect();
         for id in exited {
-            if let Some(terminal) = self.terminals.remove(&id) {
-                if self
-                    .terminal_by_project
-                    .get(&terminal.descriptor.project_id)
-                    == Some(&id)
-                {
-                    self.terminal_by_project
-                        .remove(&terminal.descriptor.project_id);
-                }
-                self.broadcast(ServerEvent::ProjectTerminalExited { terminal_id: id });
-            }
+            self.remove_project_terminal(id);
         }
         self.setup_terminals
             .retain(|_, terminal| !terminal.exited.load(Ordering::Acquire));
@@ -37,6 +37,7 @@ impl RuntimeState {
         self.reap_orphan_writers();
         self.runtime_status().active_session_count != 0
             || self.remote_mutations != 0
+            || self.terminal_cleanup_active
             || !self.children.is_empty()
             || !self.app_server_turns.is_empty()
             || !self.acceptance_controls.is_empty()
@@ -46,34 +47,49 @@ impl RuntimeState {
             || !self.setup_terminals.is_empty()
     }
 
-    fn close_project_terminals_for_upgrade(&mut self) -> io::Result<()> {
-        let all = remote_process::processes()?;
-        let mut roots = Vec::new();
-        for terminal in self.terminals.values() {
-            let pid = terminal
-                .child
-                .process_id()
-                .ok_or_else(|| io::Error::other("Cannot identify Ditch terminal process"))?;
-            if let Some(process) = all.iter().find(|p| p.pid == pid && p.state != 'Z') {
-                if process.parent != std::process::id() || process.session != pid {
-                    return Err(io::Error::other("Ditch terminal ownership changed"));
-                }
-                roots.push(process.clone());
-            }
+}
+
+// Snapshot ownership under the state lock; process inspection/signalling and
+// reaping must never hold that lock. Only captured terminal IDs are removed.
+fn close_project_terminal_sessions(state: &Arc<Mutex<RuntimeState>>, ids: &[Uuid]) -> io::Result<()> {
+    let owned = {
+        let mut locked = state.lock().unwrap();
+        if ids.iter().any(|id| locked.terminal_closing.contains(id)) {
+            return Err(io::Error::other("Terminal cleanup is already completing"));
         }
-        remote_process::close_terminal_sessions(&roots)?;
-        for (id, mut terminal) in self.terminals.drain().collect::<Vec<_>>() {
-            // Only registered project terminals are removed. Setup terminals,
-            // agent handles and terminals outside Ditch are separate owners.
-            thread::spawn(move || {
-                let _ = terminal.child.wait();
-            });
-            self.terminal_by_project
-                .remove(&terminal.descriptor.project_id);
-            self.broadcast(ServerEvent::ProjectTerminalExited { terminal_id: id });
+        let owned = ids.iter().filter_map(|id| locked.terminals.get(id).map(|terminal| {
+            terminal.writer.suspend();
+            (*id, terminal.child.process_id())
+        })).collect::<Vec<_>>();
+        locked.terminal_closing.extend(owned.iter().map(|(id, _)| *id));
+        owned
+    };
+    struct Closing<'a>(&'a Arc<Mutex<RuntimeState>>, &'a [(Uuid, Option<u32>)]);
+    impl Drop for Closing<'_> {
+        fn drop(&mut self) {
+            let mut locked = self.0.lock().unwrap();
+            for (id, _) in self.1 { locked.terminal_closing.remove(id); }
         }
-        Ok(())
     }
+    let _closing = Closing(state, &owned);
+    let all = remote_process::processes()?;
+    let mut roots = Vec::new();
+    for (_, pid) in &owned {
+        let pid = pid.ok_or_else(|| io::Error::other("Cannot identify Ditch terminal process"))?;
+        if let Some(process) = all.iter().find(|p| p.pid == pid && p.state != 'Z') {
+            if process.parent != std::process::id() || process.session != pid {
+                return Err(io::Error::other("Ditch terminal ownership changed"));
+            }
+            roots.push(process.clone());
+        }
+    }
+    remote_process::close_terminal_sessions(&roots)?;
+    let removed = {
+        let mut locked = state.lock().unwrap();
+        owned.iter().filter_map(|(id, _)| locked.remove_project_terminal(*id)).collect::<Vec<_>>()
+    };
+    for mut terminal in removed { thread::spawn(move || { let _ = terminal.child.wait(); }); }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -94,7 +110,7 @@ mod maintenance_tests {
         drop(pair.slave);
         let pid = child.process_id().unwrap();
         let id = Uuid::new_v4();
-        let writer = pair.master.take_writer().unwrap();
+        let writer = project_terminal_io::Writer::new(pair.master.as_raw_fd().unwrap()).unwrap();
         runtime.terminals.insert(
             id,
             ProjectTerminalRecord {
@@ -104,7 +120,8 @@ mod maintenance_tests {
                     shell: "/bin/sh".into(),
                 },
                 master: Arc::new(Mutex::new(pair.master)),
-                writer: Arc::new(Mutex::new(writer)),
+                writer: Arc::new(writer),
+                output_done: Arc::new(AtomicBool::new(true)),
                 child,
             },
         );
@@ -172,13 +189,14 @@ mod maintenance_tests {
             shell: "/bin/sh".into(),
         };
         let id = descriptor.id;
-        let writer = pair.master.take_writer().unwrap();
+        let writer = project_terminal_io::Writer::new(pair.master.as_raw_fd().unwrap()).unwrap();
         runtime.terminals.insert(
             id,
             ProjectTerminalRecord {
                 descriptor,
                 master: Arc::new(Mutex::new(pair.master)),
-                writer: Arc::new(Mutex::new(writer)),
+                writer: Arc::new(writer),
+                output_done: Arc::new(AtomicBool::new(true)),
                 child,
             },
         );
@@ -250,6 +268,8 @@ impl RemoteMutationGuard {
             request,
             ClientRequest::RemoteRuntimeMaintenance { .. }
                 | ClientRequest::Health
+                | ClientRequest::GetProjectTerminalStatus { .. }
+                | ClientRequest::CloseProjectTerminal { .. }
                 | ClientRequest::RuntimeStatus
                 | ClientRequest::HostIdentityStatus
                 | ClientRequest::Snapshot
@@ -313,7 +333,13 @@ fn remote_maintenance_request(
             );
         }
         locked.remote_maintenance = Some((token, Instant::now() + Duration::from_secs(180)));
-        if let Err(error) = locked.close_project_terminals_for_upgrade() {
+        locked.terminal_cleanup_active = true;
+        let ids = locked.terminals.keys().copied().collect::<Vec<_>>();
+        drop(locked);
+        let result = close_project_terminal_sessions(&state, &ids);
+        let mut locked = state.lock().unwrap();
+        locked.terminal_cleanup_active = false;
+        if let Err(error) = result {
             locked.remote_maintenance = None;
             return protocol_error("terminal_close_failed", error.to_string());
         }
@@ -328,6 +354,9 @@ fn remote_maintenance_request(
     }
     match action {
         "cancel" => {
+            if locked.terminal_cleanup_active {
+                return protocol_error("runtime_busy", "Terminal cleanup is still completing.");
+            }
             locked.remote_maintenance = None;
             ServerResponse::Accepted
         }

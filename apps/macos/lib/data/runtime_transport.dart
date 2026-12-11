@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -10,12 +11,16 @@ const runtimeDeploymentEnvironment = String.fromEnvironment(
 class RuntimeTransport {
   RuntimeTransport({
     String? socketPath,
+    this.terminalTimeout = const Duration(seconds: 8),
     String deploymentEnvironment = runtimeDeploymentEnvironment,
   }) : socketPath =
            socketPath ??
            defaultSocketPath(deploymentEnvironment: deploymentEnvironment);
 
   final String socketPath;
+  final Duration terminalTimeout;
+  String? _eventEpoch;
+  int _eventSequence = 0;
   final _random = Random.secure();
 
   static String defaultSocketPath({
@@ -34,26 +39,54 @@ class RuntimeTransport {
   }
 
   Future<Map<String, dynamic>> request(Object body) async {
+    final terminalRequest =
+        body is Map &&
+        body.keys.any((key) => key.toString().contains('ProjectTerminal'));
+    final timeout = terminalRequest ? terminalTimeout : responseTimeout(body);
+    final elapsed = Stopwatch()..start();
+    Duration remaining() {
+      final left = timeout - elapsed.elapsed;
+      if (left <= Duration.zero) {
+        throw TimeoutException('Runtime request deadline expired');
+      }
+      return left;
+    }
+
     final socket = await Socket.connect(
       InternetAddress(socketPath, type: InternetAddressType.unix),
       0,
-      timeout: const Duration(seconds: 2),
+      timeout: timeout < const Duration(seconds: 2)
+          ? timeout
+          : const Duration(seconds: 2),
     );
+    final id = _newRequestUuid();
     try {
+      remaining();
       socket.writeln(
         jsonEncode({
           'protocol_version': 1,
-          'id': _newRequestUuid(),
+          'id': id,
           'sent_at': DateTime.now().toUtc().toIso8601String(),
           'body': body,
         }),
       );
-      await socket.flush();
+      await socket.flush().timeout(remaining());
       final line = await utf8.decoder
           .bind(socket)
           .transform(const LineSplitter())
           .first
-          .timeout(responseTimeout(body));
+          .timeout(remaining());
+      if (terminalRequest) {
+        final envelope = jsonDecode(line);
+        if (envelope is! Map ||
+            envelope['id'] != id ||
+            envelope['protocol_version'] != 1) {
+          throw const DitchRuntimeException(
+            'terminal_response_mismatch',
+            'Terminal response correlation failed.',
+          );
+        }
+      }
       return parseRuntimeResponseLine(line);
     } finally {
       socket.destroy();
@@ -69,6 +102,10 @@ class RuntimeTransport {
 
     if (body is Map && body['GitHub'] is Map) {
       return const Duration(minutes: 12);
+    }
+    if (body is Map &&
+        body.keys.any((key) => key.toString().contains('ProjectTerminal'))) {
+      return const Duration(seconds: 8);
     }
     return const Duration(seconds: 100);
   }
@@ -99,16 +136,65 @@ class RuntimeTransport {
           'sent_at': DateTime.now().toUtc().toIso8601String(),
           'body':
               body ??
-              {
-                'SubscribeEvents': {'since_sequence': sinceSequence},
-              },
+              (_eventEpoch == null
+                  ? {
+                      'SubscribeEvents': {'since_sequence': sinceSequence},
+                    }
+                  : {
+                      'SubscribeEventsSince': {
+                        'epoch': _eventEpoch,
+                        'sequence': _eventSequence,
+                      },
+                    }),
         }),
       );
       await socket.flush();
+      var firstEvent = true;
+      final lines = utf8.decoder.bind(socket).transform(const LineSplitter());
       await for (final line
-          in utf8.decoder.bind(socket).transform(const LineSplitter())) {
+          in body == null
+              ? lines.timeout(const Duration(seconds: 25))
+              : lines) {
         // A denied subscription is a protocol error, not an ordinary event.
-        yield parseRuntimeResponseLine(line);
+        final event = parseRuntimeResponseLine(line);
+        if (body == null &&
+            event['epoch'] is String &&
+            event['sequence'] is num) {
+          final epoch = event['epoch'] as String;
+          final sequence = (event['sequence'] as num).toInt();
+          final payload = event['event'];
+          final snapshot =
+              payload is Map && payload.containsKey('SnapshotReplaced');
+          if (payload == 'Heartbeat') {
+            firstEvent = false;
+            yield event;
+            continue;
+          }
+          // A live SnapshotReplaced is an ordinary sequenced event. Only the
+          // subscription's replacement baseline means replay was unavailable.
+          // Older runtimes omit the marker; be conservative once at attach.
+          final reset =
+              snapshot &&
+              (event['subscription_reset'] == true ||
+                  (!event.containsKey('subscription_reset') && firstEvent));
+          firstEvent = false;
+          if (!reset && _eventEpoch != null) {
+            if (epoch == _eventEpoch && sequence <= _eventSequence) continue;
+            if (epoch != _eventEpoch || sequence != _eventSequence + 1) {
+              // Keep the last accepted cursor so reconnect can replay the gap.
+              throw const DitchRuntimeException(
+                'runtime_event_discontinuity',
+                'Runtime events need replay. Reconnecting.',
+              );
+            }
+          }
+          if (reset && _eventEpoch != null) {
+            event['terminal_output_gap'] = true;
+          }
+          _eventEpoch = epoch;
+          _eventSequence = sequence;
+        }
+        yield event;
       }
     } finally {
       socket?.destroy();

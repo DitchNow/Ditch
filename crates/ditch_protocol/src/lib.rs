@@ -267,9 +267,13 @@ pub enum ClientRequest {
         columns: u16,
         rows: u16,
     },
+    GetProjectTerminalStatus { project_id: ProjectId },
+    ResumeProjectTerminalInput { terminal_id: Uuid },
     WriteProjectTerminal {
         terminal_id: Uuid,
         data: Vec<u8>,
+        #[serde(default)]
+        expires_at_ms: Option<i64>,
     },
     ResizeProjectTerminal {
         terminal_id: Uuid,
@@ -373,6 +377,11 @@ pub enum ServerResponse {
     CodexInstallations(Vec<CodexInstallation>),
     CodexReadiness(CodexReadiness),
     ProjectTerminal(ProjectTerminal),
+    ProjectTerminalStatus {
+        terminal: Option<ProjectTerminal>,
+        input_suspended: bool,
+        output_available: bool,
+    },
     SetupTerminal(SetupTerminal),
     SetupTerminalOutput(SetupTerminalOutput),
     ProjectDirectory(ProjectDirectory),
@@ -750,6 +759,8 @@ pub enum ServerEvent {
         /// control sequences and avoiding lossy text conversion in the daemon.
         data: Vec<u8>,
     },
+    ProjectTerminalOutputGap { terminal_id: Uuid },
+    ProjectTerminalFailed { terminal_id: Uuid },
     ProjectTerminalExited {
         terminal_id: Uuid,
     },

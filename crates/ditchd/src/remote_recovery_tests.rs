@@ -321,6 +321,179 @@ fn event_replay_is_bounded_and_slow_subscribers_are_disconnected() {
 }
 
 #[test]
+fn terminal_snapshot_poll_does_not_consume_streamed_output() {
+    let mut runtime = test_runtime();
+    let epoch = Uuid::new_v4();
+    runtime.remote_event_cursors.insert("fixture".into(), (epoch, 2));
+    let mut snapshot = runtime.snapshot();
+    snapshot.event_epoch = epoch;
+    snapshot.event_sequence = 10;
+    reconcile_remote_snapshot_locked(&mut runtime, "fixture", &[], epoch, snapshot, 0);
+    assert_eq!(runtime.remote_event_cursors["fixture"], (epoch, 2));
+    assert_eq!(runtime.remote_snapshot_cursors["fixture"], (epoch, 10));
+    let id = Uuid::new_v4();
+    runtime.remote_terminal_hosts.insert(id, "fixture".into());
+    let before = runtime.next_sequence;
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalOutput { terminal_id: id, data: vec![65] });
+    assert_eq!(runtime.next_sequence, before + 1);
+}
+
+#[test]
+fn terminal_remote_snapshots_only_report_loss_for_an_explicit_failed_replay() {
+    let mut runtime = test_runtime();
+    let first = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    runtime.remote_terminal_hosts.insert(first, "first".into());
+    runtime.remote_terminal_hosts.insert(other, "other".into());
+    let state = Arc::new(Mutex::new(runtime));
+    for sequence in 1..=100 {
+        let snapshot = state.lock().unwrap().snapshot();
+        apply_remote_stream_event(&state, "first", epoch, sequence,
+            ServerEvent::SnapshotReplaced(snapshot), false);
+    }
+    {
+        let locked = state.lock().unwrap();
+        assert!(!locked.event_replay.iter().any(|(_, frame)| frame.contains("ProjectTerminalOutputGap")));
+        assert!(locked.event_replay.iter().all(|(_, frame)| {
+            let frame: Value = serde_json::from_str(frame).unwrap();
+            frame["body"]["subscription_reset"] == false
+        }));
+    }
+    let snapshot = state.lock().unwrap().snapshot();
+    apply_remote_stream_event(&state, "first", epoch, 200,
+        ServerEvent::SnapshotReplaced(snapshot), true);
+    let locked = state.lock().unwrap();
+    let gaps = locked.event_replay.iter().filter_map(|(_, frame)| {
+        let frame: Value = serde_json::from_str(frame).unwrap();
+        frame["body"]["event"]["ProjectTerminalOutputGap"]["terminal_id"].as_str().map(str::to_owned)
+    }).collect::<Vec<_>>();
+    assert_eq!(gaps, vec![first.to_string()]);
+    assert_eq!(locked.remote_terminal_hosts[&other], "other");
+}
+
+#[test]
+fn terminal_replay_snapshot_is_not_a_subscription_reset() {
+    let mut runtime = test_runtime();
+    let epoch = runtime.instance_id;
+    runtime.broadcast(ServerEvent::RuntimeStatusChanged(runtime.runtime_status()));
+    runtime.broadcast(ServerEvent::SnapshotReplaced(runtime.snapshot()));
+    let state = Arc::new(Mutex::new(runtime));
+    let (writer, reader) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let cloned = state.clone();
+    let task = thread::spawn(move || subscribe_since(writer, cloned, Some((epoch, 1))));
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let frame: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(frame["body"]["subscription_reset"], false);
+    assert!(frame["body"]["event"]["SnapshotReplaced"].is_object());
+    state.lock().unwrap().subscribers.clear();
+    assert!(task.join().unwrap().is_ok());
+}
+
+#[test]
+fn terminal_attachment_retains_output_and_exit_until_ownership_is_known() {
+    let mut runtime = test_runtime();
+    let terminal = ProjectTerminal { id: Uuid::new_v4(), project_id: ProjectId::new(), shell: "sh".into() };
+    runtime.begin_terminal_attachment("fixture");
+    let before = runtime.next_sequence;
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalOutput { terminal_id: terminal.id, data: vec![65, 66] });
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalExited { terminal_id: terminal.id });
+    assert_eq!(runtime.next_sequence, before);
+    runtime.finish_terminal_attachment("fixture", Some(&terminal));
+    assert_eq!(runtime.next_sequence, before + 2);
+    assert!(!runtime.remote_terminal_hosts.contains_key(&terminal.id));
+    assert!(runtime.remote_terminal_attachments.is_empty());
+}
+
+#[test]
+fn terminal_attachment_flood_is_bounded_and_announces_a_gap() {
+    let mut runtime = test_runtime();
+    let terminal = ProjectTerminal { id: Uuid::new_v4(), project_id: ProjectId::new(), shell: "sh".into() };
+    runtime.begin_terminal_attachment("fixture");
+    for _ in 0..100 {
+        forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalOutput { terminal_id: terminal.id, data: vec![65; 8192] });
+    }
+    assert!(runtime.remote_terminal_attachments["fixture"].bytes <= 256 * 1024);
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalExited { terminal_id: terminal.id });
+    runtime.finish_terminal_attachment("fixture", Some(&terminal));
+    assert!(runtime.event_replay.iter().any(|(_, frame)| frame.contains("ProjectTerminalOutputGap")));
+    assert!(!runtime.remote_terminal_hosts.contains_key(&terminal.id));
+    assert!(runtime.event_replay.back().unwrap().1.contains("ProjectTerminalExited"));
+}
+
+#[test]
+fn terminal_status_lookup_never_spawns_a_shell() {
+    let mut runtime = test_runtime();
+    let project = Project::new("Status", &runtime.paths.data_dir);
+    runtime.projects.insert(project.root_key(), project.clone());
+    let state = Arc::new(Mutex::new(runtime));
+    assert!(matches!(project_terminal_status_for_target(state.clone(), project.id),
+        ServerResponse::ProjectTerminalStatus { terminal: None, input_suspended: false, .. }));
+    assert!(state.lock().unwrap().terminals.is_empty());
+}
+
+#[test]
+fn terminal_subscription_announces_readiness_even_with_an_empty_replay() {
+    let runtime = test_runtime();
+    let cursor = (runtime.instance_id, runtime.next_sequence - 1);
+    let state = Arc::new(Mutex::new(runtime));
+    let (writer, reader) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let cloned = state.clone();
+    let task = thread::spawn(move || subscribe_since(writer, cloned, Some(cursor)));
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let envelope: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(envelope["body"]["event"], "Heartbeat");
+    assert_eq!(envelope["body"]["sequence"], cursor.1);
+    state.lock().unwrap().subscribers.clear();
+    assert!(task.join().unwrap().is_ok());
+}
+
+#[test]
+fn terminal_stalled_pty_does_not_block_health_or_close() {
+    let mut runtime = test_runtime();
+    let project = Project::new("Blocked PTY", &runtime.paths.data_dir);
+    let pair = native_pty_system().openpty(terminal_size(80, 24)).unwrap();
+    let fd = pair.master.as_raw_fd().unwrap();
+    let mut termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(fd, &mut termios) }, 0);
+    unsafe { libc::cfmakeraw(&mut termios); }
+    assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) }, 0);
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args(["-c", "exec sleep 30"]);
+    let child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let writer = Arc::new(project_terminal_io::Writer::new(fd).unwrap());
+    let id = Uuid::new_v4();
+    runtime.terminal_by_project.insert(project.id, id);
+    runtime.terminals.insert(id, ProjectTerminalRecord {
+        descriptor: ProjectTerminal { id, project_id: project.id, shell: "sh".into() },
+        master: Arc::new(Mutex::new(pair.master)), writer,
+        output_done: Arc::new(AtomicBool::new(false)), child,
+    });
+    let (tx, rx) = mpsc::sync_channel(10);
+    runtime.subscribers.push(tx);
+    let state = Arc::new(Mutex::new(runtime));
+    let cloned = state.clone();
+    let write = thread::spawn(move || write_project_terminal(cloned, id, vec![65; 65536], None));
+    thread::sleep(Duration::from_millis(30));
+    let start = Instant::now();
+    assert!(matches!(handle_request(ClientRequest::Health, state.clone()), ServerResponse::Health(_)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(matches!(close_project_terminal(state.clone(), id), ServerResponse::Accepted));
+    assert!(matches!(write.join().unwrap(), ServerResponse::Error(_)));
+    assert!(state.lock().unwrap().terminals.is_empty());
+    assert!(state.lock().unwrap().terminal_closing.is_empty());
+    assert_eq!(rx.try_iter().filter(|frame| frame.contains("ProjectTerminalExited")).count(), 1);
+    assert!(matches!(close_project_terminal(state, id), ServerResponse::Accepted));
+}
+
+#[test]
 fn event_subscription_replays_in_order_and_replaces_an_old_epoch() {
     for old_epoch in [false, true] {
         let mut runtime = test_runtime();
@@ -346,6 +519,7 @@ fn event_subscription_replays_in_order_and_replaces_an_old_epoch() {
         let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(frame["body"]["sequence"], 2);
         assert_eq!(frame["body"]["epoch"], epoch.to_string());
+        assert_eq!(frame["body"]["subscription_reset"], old_epoch);
         assert_eq!(
             frame["body"]["event"].get("SnapshotReplaced").is_some(),
             old_epoch

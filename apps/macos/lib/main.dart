@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
 import 'application/command_center_controller.dart';
+import 'application/project_terminal_controller.dart';
 import 'application/agent_prompt_drafts.dart';
 import 'data/prompt_attachment.dart';
 import 'widgets/native_file_drop_region.dart';
@@ -767,20 +768,15 @@ class AgentSettingsScope extends InheritedWidget {
       (loadModels == null) != (oldWidget.loadModels == null);
 }
 
-class ProjectTerminalSession {
+class ProjectTerminalSession extends ProjectTerminalController {
   ProjectTerminalSession({
-    required this.id,
-    required this.projectId,
-    required this.shell,
+    required super.id,
+    required super.projectId,
+    required super.shell,
+    super.client,
+    super.reconnectTransport,
+    super.onAttached,
   });
-
-  final String id;
-  final String projectId;
-  final String shell;
-  final Terminal terminal = Terminal(
-    maxLines: 10000,
-    platform: TerminalTargetPlatform.macos,
-  );
 }
 
 class AgentSession {
@@ -1238,7 +1234,7 @@ List<AttentionEvent> attentionForProject(
       .toList();
 }
 
-class DitchRuntimeClient implements ProjectCloneClient {
+class DitchRuntimeClient implements ProjectCloneClient, ProjectTerminalClient {
   DitchRuntimeClient({
     String? socketPath,
     String deploymentEnvironment = ditchDeploymentEnvironment,
@@ -1248,10 +1244,20 @@ class DitchRuntimeClient implements ProjectCloneClient {
        );
 
   final RuntimeTransport _transport;
+  bool? _supportsTerminalIo;
 
   String get socketPath => _transport.socketPath;
 
   Future<Map<String, dynamic>> request(Object body) async {
+    if (_supportsTerminalIo == false &&
+        body is Map &&
+        body.keys.any((key) => key.toString().contains('ProjectTerminal'))) {
+      throw const DitchRuntimeException(
+        'terminal_upgrade_required',
+        'Update the Ditch runtime before opening or reconnecting terminals.',
+      );
+    }
+
     bool usesOss(Object? value) => value is Map
         ? value.containsKey('Ollama') ||
               value['inference_endpoint_id'] != null ||
@@ -1279,7 +1285,13 @@ class DitchRuntimeClient implements ProjectCloneClient {
       _transport.subscribeToolEvents();
 
   Future<RuntimeStatusDto> runtimeStatus() async {
-    return RuntimeStatusDto.fromResponse(await request('RuntimeStatus'));
+    final status = RuntimeStatusDto.fromResponse(
+      await request('RuntimeStatus'),
+    );
+    _supportsTerminalIo = status.capabilities.contains(
+      'project_terminal_io_v1',
+    );
+    return status;
   }
 
   Future<Map<String, dynamic>> shutdownRuntime() {
@@ -1676,6 +1688,7 @@ class DitchRuntimeClient implements ProjectCloneClient {
     });
   }
 
+  @override
   Future<Map<String, dynamic>> openProjectTerminal({
     required String projectId,
     required int columns,
@@ -1688,12 +1701,31 @@ class DitchRuntimeClient implements ProjectCloneClient {
     },
   });
 
+  @override
   Future<void> writeProjectTerminal(String terminalId, List<int> data) async {
     await request({
-      'WriteProjectTerminal': {'terminal_id': terminalId, 'data': data},
+      'WriteProjectTerminal': {
+        'terminal_id': terminalId,
+        'data': data,
+        'expires_at_ms': DateTime.now().millisecondsSinceEpoch + 5000,
+      },
     });
   }
 
+  @override
+  Future<Map<String, dynamic>> projectTerminalStatus(String projectId) =>
+      request({
+        'GetProjectTerminalStatus': {'project_id': projectId},
+      });
+
+  @override
+  Future<void> resumeProjectTerminalInput(String terminalId) async {
+    await request({
+      'ResumeProjectTerminalInput': {'terminal_id': terminalId},
+    });
+  }
+
+  @override
   Future<void> resizeProjectTerminal(
     String terminalId,
     int columns,
@@ -1708,6 +1740,7 @@ class DitchRuntimeClient implements ProjectCloneClient {
     });
   }
 
+  @override
   Future<void> closeProjectTerminal(String terminalId) async {
     await request({
       'CloseProjectTerminal': {'terminal_id': terminalId},
@@ -2061,6 +2094,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   final _attention = <AttentionEvent>[];
   final _readAttentionIds = <String>{};
   final Map<String, ProjectTerminalSession> _projectTerminals = {};
+  bool _runtimeSubscriptionReady = false;
   final Map<String, ProjectFilesState> _projectFiles = {};
   final Map<String, String> _remoteHostStatus = {};
   final List<Map<String, dynamic>> _permissionQueue = [];
@@ -2351,40 +2385,95 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
 
   final Set<String> _remoteTerminalAutoOpenSuppressed = {};
 
+  final Map<String, List<Map<String, dynamic>>> _earlyTerminalEvents = {};
+  int _earlyTerminalBytes = 0;
+  bool _earlyTerminalGap = false;
+
   Future<void> _ensureSelectedProjectTerminal({
     bool userRequested = false,
   }) async {
     final project = _selectedProjectOrNull;
-    if (project == null) return;
+    if (project == null || project.id == null || !_runtimeSubscriptionReady)
+      return;
     if (!userRequested &&
         _remoteTerminalAutoOpenSuppressed.contains(project.sshHostAlias))
       return;
-    final projectId = project.id;
-    if (projectId == null || _projectTerminals.containsKey(projectId)) return;
-    try {
-      final response = await _runtimeClient.openProjectTerminal(
-        projectId: projectId,
-        columns: 90,
-        rows: 24,
-      );
-      final value = response['ProjectTerminal'];
-      if (value is! Map || !mounted) return;
-      final id = value['id']?.toString();
-      if (id == null || id.isEmpty) return;
-      final terminal = ProjectTerminalSession(
-        id: id,
-        projectId: projectId,
-        shell: value['shell']?.toString() ?? 'shell',
-      );
-      terminal.terminal.onOutput = (data) {
-        unawaited(_runtimeClient.writeProjectTerminal(id, utf8.encode(data)));
-      };
-      terminal.terminal.onResize = (columns, rows, _, _) {
-        unawaited(_runtimeClient.resizeProjectTerminal(id, columns, rows));
-      };
-      setState(() => _projectTerminals[projectId] = terminal);
-    } on Object catch (_) {
-      // Runtime connection failures already surface through its recovery UI.
+    final projectId = project.id!;
+    if (_projectTerminals.containsKey(projectId)) return;
+    late final ProjectTerminalSession terminal;
+    terminal = ProjectTerminalSession(
+      id: '',
+      projectId: projectId,
+      shell: 'shell',
+      client: _runtimeClient,
+      onAttached: () {
+        if (mounted) _flushEarlyTerminalEvents(terminal);
+      },
+      reconnectTransport: () async {
+        if (_runtimeEvents == null || !_runtimeSnapshotHydrated)
+          await _connectRuntime();
+        if (_runtimeEvents == null ||
+            !_runtimeSnapshotHydrated ||
+            !_runtimeSubscriptionReady ||
+            _runtimeConnecting) {
+          throw const DitchRuntimeException(
+            'runtime_disconnected',
+            'Runtime reconnect is still pending. Retry shortly.',
+          );
+        }
+      },
+    );
+    setState(() => _projectTerminals[projectId] = terminal);
+    await terminal.open();
+    if (!mounted || !identical(_projectTerminals[projectId], terminal)) return;
+    _flushEarlyTerminalEvents(terminal);
+  }
+
+  void _flushEarlyTerminalEvents(ProjectTerminalSession terminal) {
+    final events = _earlyTerminalEvents.remove(terminal.id) ?? const [];
+    if (_earlyTerminalGap) terminal.markOutputGap();
+    for (final event in events) {
+      _deliverTerminalEvent(terminal, event);
+    }
+    if (!_projectTerminals.values.any(
+      (t) => t.state == ProjectTerminalState.connecting,
+    )) {
+      _earlyTerminalEvents.clear();
+      _earlyTerminalBytes = 0;
+      _earlyTerminalGap = false;
+    }
+  }
+
+  void _deliverTerminalEvent(
+    ProjectTerminalSession terminal,
+    Map<String, dynamic> event,
+  ) {
+    if (event['ProjectTerminalOutput'] case final Map output) {
+      final raw = output['data'];
+      if (raw is List)
+        terminal.addOutput(raw.whereType<num>().map((b) => b.toInt()).toList());
+    } else if (event.containsKey('ProjectTerminalOutputGap')) {
+      terminal.markOutputGap();
+    } else if (event.containsKey('ProjectTerminalFailed')) {
+      terminal.outputFailed();
+    } else if (event.containsKey('ProjectTerminalExited')) {
+      terminal.exited();
+      final project = _projects
+          .where((p) => p.id == terminal.projectId)
+          .firstOrNull;
+      if (project?.sshHostAlias case final String alias)
+        _remoteTerminalAutoOpenSuppressed.add(alias);
+    }
+  }
+
+  Future<void> _reconcileTerminals() async {
+    for (final terminal in _projectTerminals.values.toList()) {
+      if (!mounted) return;
+      if (terminal.state == ProjectTerminalState.exited ||
+          terminal.state == ProjectTerminalState.connecting)
+        continue;
+      await terminal.reconnect();
+      if (mounted) _flushEarlyTerminalEvents(terminal);
     }
   }
 
@@ -2528,6 +2617,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     _runtimeStableTimer?.cancel();
     final attempt = ++_runtimeConnectionAttempt;
     _runtimeConnecting = true;
+    _runtimeSubscriptionReady = false;
     _presentation.connecting(reconnecting: _runtimeInstanceId != null);
     try {
       final previousEvents = _runtimeEvents;
@@ -2599,6 +2689,11 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       _runtimeConnectionFailed(error, attempt);
     } finally {
       _runtimeConnecting = false;
+      if (_isCurrentRuntimeAttempt(attempt) &&
+          _runtimeEvents != null &&
+          _runtimeSnapshotHydrated) {
+        unawaited(_reconcileTerminals());
+      }
     }
   }
 
@@ -2606,6 +2701,10 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     if (!_isCurrentRuntimeAttempt(attempt)) return;
     // Error/done callbacks and late status replies belong to one attempt.
     final failedAttempt = ++_runtimeConnectionAttempt;
+    _runtimeSubscriptionReady = false;
+    for (final terminal in _projectTerminals.values) {
+      terminal.disconnect();
+    }
     _runtimeStableTimer?.cancel();
     _runtimeReconnectTimer?.cancel();
     final events = _runtimeEvents;
@@ -3373,6 +3472,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     _runtimeReconnectTimer?.cancel();
     _runtimeStableTimer?.cancel();
     _runtimeEvents?.cancel();
+    for (final terminal in _projectTerminals.values) {
+      terminal.dispose();
+    }
     WidgetsBinding.instance.removeObserver(this);
     _productUpdates.removeListener(_productUpdateChanged);
     if (widget.updates == null) _productUpdates.dispose();
@@ -3737,7 +3839,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     _promptDrafts.removeProject(_projectKey(removedProject));
     setState(() {
       _projects.removeWhere((project) => project.id == projectId);
-      _projectTerminals.remove(projectId);
+      _projectTerminals.remove(projectId)?.dispose();
       _agentSessions.removeWhere((session) => session.projectId == projectId);
       _attention.removeWhere((event) => event.projectId == projectId);
       for (final id in removedSessionIds) {
@@ -4436,65 +4538,77 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _handleRuntimeEvent(Map<String, dynamic> envelopeBody) {
+    if (!_runtimeSubscriptionReady) {
+      _runtimeSubscriptionReady = true;
+      unawaited(_ensureSelectedProjectTerminal());
+    }
     final eventBody = envelopeBody['event'];
     if (eventBody is! Map<String, dynamic>) {
       return;
     }
 
     _tasks.applyEvent(eventBody);
+    if (envelopeBody['terminal_output_gap'] == true) {
+      for (final terminal in _projectTerminals.values) {
+        terminal.markOutputGap();
+      }
+    }
     final snapshotReplaced = eventBody['SnapshotReplaced'];
     if (snapshotReplaced is Map<String, dynamic>) {
       _hydrateRuntimeSnapshot({'Snapshot': snapshotReplaced});
       return;
     }
 
-    final terminalOutput = eventBody['ProjectTerminalOutput'];
-    if (terminalOutput is Map) {
-      final id = terminalOutput['terminal_id']?.toString();
-      final raw = terminalOutput['data'];
-      final session = id == null
-          ? null
-          : _projectTerminals.values.where((item) => item.id == id).firstOrNull;
-      if (session != null && raw is List) {
-        final bytes = raw.whereType<num>().map((byte) => byte.toInt()).toList();
-        session.terminal.write(utf8.decode(bytes, allowMalformed: true));
-      }
-      return;
-    }
-
-    final terminalExited = eventBody['ProjectTerminalExited'];
     final remoteRestart = eventBody['RemoteRuntimeRestarted'];
     if (remoteRestart is Map) {
       final alias = remoteRestart['alias']?.toString();
       if (alias != null) {
-        setState(() {
-          _remoteTerminalAutoOpenSuppressed.add(alias);
-          for (final project in _projects.where(
-            (project) => project.sshHostAlias == alias,
-          )) {
-            _projectTerminals.remove(project.id);
-          }
-        });
+        _remoteTerminalAutoOpenSuppressed.add(alias);
+        for (final project in _projects.where((p) => p.sshHostAlias == alias)) {
+          _projectTerminals[project.id]?.exited();
+        }
       }
       return;
     }
-    if (terminalExited is Map) {
-      final id = terminalExited['terminal_id']?.toString();
-      if (id != null) {
-        final keys = _projectTerminals.entries
-            .where((entry) => entry.value.id == id)
-            .map((entry) => entry.key)
-            .toList();
-        if (keys.isNotEmpty) {
-          setState(() {
-            for (final project in _projects.where(
-              (project) => keys.contains(project.id),
-            )) {
-              final alias = project.sshHostAlias;
-              if (alias != null) _remoteTerminalAutoOpenSuppressed.add(alias);
-            }
-            keys.forEach(_projectTerminals.remove);
-          });
+    final terminalEvent =
+        eventBody['ProjectTerminalOutput'] ??
+        eventBody['ProjectTerminalExited'] ??
+        eventBody['ProjectTerminalOutputGap'] ??
+        eventBody['ProjectTerminalFailed'];
+    if (terminalEvent is Map) {
+      final id = terminalEvent['terminal_id']?.toString();
+      final terminal = _projectTerminals.values
+          .where((t) => t.id == id)
+          .firstOrNull;
+      if (terminal != null) {
+        _deliverTerminalEvent(terminal, eventBody);
+      } else if (id != null &&
+          _projectTerminals.values.any(
+            (t) => t.state == ProjectTerminalState.connecting,
+          )) {
+        final size = terminalEvent['data'] is List
+            ? (terminalEvent['data'] as List).length
+            : 32;
+        if (_earlyTerminalBytes + size > 256 * 1024 &&
+            terminalEvent['data'] is! List) {
+          _earlyTerminalGap = true;
+          for (final events in _earlyTerminalEvents.values) {
+            events.removeWhere(
+              (event) => event.containsKey('ProjectTerminalOutput'),
+            );
+          }
+          _earlyTerminalBytes = _earlyTerminalEvents.values.fold(
+            0,
+            (total, events) => total + events.length * 32,
+          );
+        }
+        if (_earlyTerminalBytes + size <= 256 * 1024 &&
+            (_earlyTerminalEvents.containsKey(id) ||
+                _earlyTerminalEvents.length < 64)) {
+          (_earlyTerminalEvents[id] ??= []).add(eventBody);
+          _earlyTerminalBytes += size;
+        } else {
+          _earlyTerminalGap = true;
         }
       }
       return;
@@ -10164,6 +10278,7 @@ class _ProjectToolsPanelState extends State<ProjectToolsPanel> {
       child: Column(
         children: [
           ProjectTerminalHeader(
+            terminal: terminal,
             terminalAvailable: terminal != null,
             expanded: widget.dockedTerminalExpanded,
             presentation: widget.presentation,
@@ -10663,6 +10778,7 @@ class ProjectTerminalSurface extends StatelessWidget {
       child: Column(
         children: [
           ProjectTerminalHeader(
+            terminal: terminal,
             terminalAvailable: terminal != null,
             expanded: true,
             presentation: presentation,
@@ -10692,32 +10808,64 @@ class ProjectTerminalBody extends StatelessWidget {
     this.onStartTerminal,
     super.key,
   });
-
   final ProjectTerminalSession? terminal;
   final VoidCallback? onEscape;
   final VoidCallback? onStartTerminal;
 
+  static Future<void> restartTerminal(
+    BuildContext context,
+    ProjectTerminalSession session,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Restart terminal?'),
+        content: const Text(
+          'This terminates the current shell and its running work, and starts a clean terminal. Scrollback will be cleared.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Restart Terminal'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await session.restart();
+  }
+
   @override
   Widget build(BuildContext context) {
-    return terminal == null
-        ? Center(
-            child: onStartTerminal == null
-                ? const Text('Starting project shell…')
-                : TextButton.icon(
-                    onPressed: onStartTerminal,
-                    icon: const Icon(Icons.terminal, size: 16),
-                    label: const Text('Open terminal'),
-                  ),
-          )
-        : TerminalView(
-            terminal!.terminal,
-            autofocus: false,
-            theme: ditchTerminalTheme(context),
-            padding: const EdgeInsets.all(8),
-
-            // Terminal applications own Escape (for example Vim's Insert mode).
-            // The outer shortcut still restores when focus is outside this view.
-          );
+    final session = terminal;
+    if (session == null) {
+      return Center(
+        child: onStartTerminal == null
+            ? const Text('Starting project shell…')
+            : TextButton.icon(
+                onPressed: onStartTerminal,
+                icon: const Icon(Icons.terminal, size: 16),
+                label: const Text('Open terminal'),
+              ),
+      );
+    }
+    return ListenableBuilder(
+      listenable: session,
+      builder: (context, _) => TerminalView(
+        session.terminal,
+        key: session.viewKey,
+        controller: session.viewController,
+        focusNode: session.focusNode,
+        readOnly: !session.acceptsInput,
+        autofocus: false,
+        theme: ditchTerminalTheme(context),
+        padding: const EdgeInsets.all(8),
+        // Focused terminal applications own Escape, including Vim Insert mode.
+      ),
+    );
   }
 }
 
@@ -10759,9 +10907,11 @@ class ProjectTerminalHeader extends StatelessWidget {
     required this.onTitleTap,
     required this.onPresentationChanged,
     this.onClose,
+    this.terminal,
     super.key,
   });
 
+  final ProjectTerminalSession? terminal;
   final bool terminalAvailable;
   final bool expanded;
   final TerminalPresentation presentation;
@@ -10803,8 +10953,17 @@ class ProjectTerminalHeader extends StatelessWidget {
                           size: 18,
                         ),
                         const SizedBox(width: 6),
-                        const Icon(Icons.terminal, size: 17),
-                        const SizedBox(width: 8),
+                        if (constraints.maxWidth >= 128) ...[
+                          if (terminal
+                              case final ProjectTerminalSession session)
+                            _ProjectTerminalStatus(
+                              session: session,
+                              showIdle: true,
+                            )
+                          else
+                            const Icon(Icons.terminal, size: 17),
+                          const SizedBox(width: 8),
+                        ],
                         const Expanded(
                           child: Text(
                             'Terminal',
@@ -10812,6 +10971,10 @@ class ProjectTerminalHeader extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
+                        if (constraints.maxWidth < 128)
+                          if (terminal
+                              case final ProjectTerminalSession session)
+                            _ProjectTerminalStatus(session: session),
                         if (!terminalAvailable &&
                             constraints.maxWidth >= 96) ...[
                           const SizedBox(width: 6),
@@ -10823,6 +10986,22 @@ class ProjectTerminalHeader extends StatelessWidget {
                 ),
               ),
             ),
+            if (terminal case final ProjectTerminalSession session)
+              ListenableBuilder(
+                listenable: session,
+                builder: (context, _) => IconButton(
+                  key: const Key('terminal-restart'),
+                  tooltip: 'Restart terminal',
+                  onPressed:
+                      session.isRestarting ||
+                          session.state == ProjectTerminalState.connecting
+                      ? null
+                      : () => unawaited(
+                          ProjectTerminalBody.restartTerminal(context, session),
+                        ),
+                  icon: const Icon(Icons.refresh, size: 18),
+                ),
+              ),
             IconButton(
               key: const Key('terminal-expand-horizontal'),
               tooltip: 'Expand terminal horizontally',
@@ -10865,6 +11044,83 @@ class ProjectTerminalHeader extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Recovery details belong to the header; the PTY viewport never changes size.
+class _ProjectTerminalStatus extends StatelessWidget {
+  const _ProjectTerminalStatus({required this.session, this.showIdle = false});
+  final ProjectTerminalSession session;
+  final bool showIdle;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: session,
+    builder: (context, _) {
+      final status = session.outputGap
+          ? 'Output was lost. The screen is preserved. Restart terminal to continue.'
+          : session.message ??
+                switch (session.state) {
+                  ProjectTerminalState.connecting =>
+                    'Connecting to the project shell…',
+                  ProjectTerminalState.disconnected => 'Terminal disconnected.',
+                  ProjectTerminalState.exited =>
+                    'Shell exited. Restart terminal to open a new shell.',
+                  ProjectTerminalState.failed => 'Terminal connection failed.',
+                  ProjectTerminalState.ready =>
+                    session.uncertainDelivery
+                        ? 'Input delivery is uncertain. Inspect the shell before resuming.'
+                        : null,
+                };
+      if (status == null) {
+        return showIdle
+            ? const Icon(Icons.terminal, size: 17)
+            : const SizedBox.shrink();
+      }
+      final canReconnect =
+          !session.outputGap &&
+          !session.isRestarting &&
+          (session.state == ProjectTerminalState.disconnected ||
+              session.state == ProjectTerminalState.failed);
+      final canResume =
+          !session.outputGap &&
+          session.state == ProjectTerminalState.ready &&
+          session.uncertainDelivery;
+      final indicator = Icon(
+        session.state == ProjectTerminalState.connecting
+            ? Icons.sync
+            : Icons.info_outline,
+        size: 16,
+        color: context.ditch.muted,
+      );
+      if (!canReconnect && !canResume) {
+        return Tooltip(
+          key: const Key('terminal-status'),
+          message: status,
+          child: indicator,
+        );
+      }
+      return PopupMenuButton<String>(
+        key: const Key('terminal-status'),
+        tooltip: status,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: indicator,
+        ),
+        itemBuilder: (_) => [
+          PopupMenuItem<String>(
+            enabled: false,
+            child: SizedBox(width: 240, child: Text(status)),
+          ),
+          PopupMenuItem<String>(
+            value: canResume ? 'resume' : 'reconnect',
+            child: Text(canResume ? 'Resume input' : 'Reconnect'),
+          ),
+        ],
+        onSelected: (action) =>
+            unawaited(session.reconnect(resumeInput: action == 'resume')),
+      );
+    },
+  );
 }
 
 enum _AddProjectKind { local, remote, github }

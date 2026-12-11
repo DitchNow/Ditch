@@ -45,6 +45,7 @@ use uuid::Uuid;
 
 const RUNTIME_IDENTITY: &str = "The Ditch Runtime";
 include!("remote_maintenance.rs");
+include!("project_terminal_io.rs");
 const RUNTIME_EDITION: &str = edition::RUNTIME_EDITION;
 const CODEX_BINARY_SETTING: &str = "codex_binary";
 const STOP_INTERRUPT_GRACE: Duration = Duration::from_millis(1500);
@@ -276,11 +277,15 @@ struct RuntimeState {
     remote_launching: HashSet<AgentId>,
     terminals: HashMap<uuid::Uuid, ProjectTerminalRecord>,
     terminal_by_project: HashMap<ditch_core::ProjectId, uuid::Uuid>,
+    terminal_opening: HashSet<ProjectId>,
+    terminal_closing: HashSet<Uuid>,
     subscribers: Vec<mpsc::SyncSender<String>>,
     event_replay: VecDeque<(u64, String)>,
     event_replay_bytes: usize,
     remote_reconcilers: HashSet<String>,
     remote_event_cursors: HashMap<String, (Uuid, u64)>,
+    remote_snapshot_cursors: HashMap<String, (Uuid, u64)>,
+    remote_terminal_attachments: HashMap<String, RemoteTerminalAttachment>,
     attention_subscribers: Vec<Sender<String>>,
     next_sequence: u64,
     instance_id: uuid::Uuid,
@@ -293,6 +298,7 @@ struct RuntimeState {
     remote_connections: ssh_remote::RemoteConnectionManager,
     remote_agent_hosts: HashMap<AgentId, String>,
     remote_terminal_hosts: HashMap<uuid::Uuid, String>,
+    remote_terminal_by_project: HashMap<ProjectId, Uuid>,
     setup_terminals: HashMap<uuid::Uuid, SetupTerminalRecord>,
     remote_attention_hosts: HashMap<uuid::Uuid, String>,
     remote_event_subscriptions: HashSet<String>,
@@ -305,12 +311,74 @@ struct RuntimeState {
     remote_runtime: bool,
     remote_maintenance: Option<(Uuid, Instant)>,
     remote_mutations: usize,
+    terminal_cleanup_active: bool,
+}
+
+#[derive(Default)]
+struct RemoteTerminalAttachment {
+    pending: usize,
+    bytes: usize,
+    overflow: bool,
+    events: VecDeque<ServerEvent>,
+}
+
+impl RuntimeState {
+    fn begin_terminal_attachment(&mut self, alias: &str) {
+        self.remote_terminal_attachments.entry(alias.to_owned()).or_default().pending += 1;
+    }
+
+    fn finish_terminal_attachment(&mut self, alias: &str, terminal: Option<&ProjectTerminal>) {
+        if let Some(terminal) = terminal {
+            if let Some(previous) = self.remote_terminal_by_project.insert(terminal.project_id, terminal.id) {
+                if previous != terminal.id { self.remote_terminal_hosts.remove(&previous); }
+            }
+            self.remote_terminal_hosts.insert(terminal.id, alias.to_owned());
+        }
+        let Some(mut pending) = self.remote_terminal_attachments.remove(alias) else { return; };
+        pending.pending = pending.pending.saturating_sub(1);
+        if let Some(terminal) = terminal {
+            if pending.overflow {
+                self.broadcast(ServerEvent::ProjectTerminalOutputGap { terminal_id: terminal.id });
+            }
+            let mut retained = VecDeque::new();
+            for event in pending.events.drain(..) {
+                let id = match &event {
+                    ServerEvent::ProjectTerminalOutput { terminal_id, .. }
+                    | ServerEvent::ProjectTerminalExited { terminal_id }
+                    | ServerEvent::ProjectTerminalOutputGap { terminal_id }
+                    | ServerEvent::ProjectTerminalFailed { terminal_id } => *terminal_id,
+                    _ => continue,
+                };
+                if id == terminal.id { forward_remote_event_locked(self, alias, event); }
+                else { retained.push_back(event); }
+            }
+            pending.events = retained;
+        }
+        if pending.pending != 0 { self.remote_terminal_attachments.insert(alias.to_owned(), pending); }
+    }
+
+    fn buffer_terminal_attachment(&mut self, alias: &str, event: ServerEvent) {
+        let Some(pending) = self.remote_terminal_attachments.get_mut(alias) else { return; };
+        let size = match &event { ServerEvent::ProjectTerminalOutput { data, .. } => data.len(), _ => 32 };
+        if pending.bytes + size > 256 * 1024 || pending.events.len() >= 512 {
+            pending.overflow = true;
+            if matches!(&event, ServerEvent::ProjectTerminalOutput { .. }) { return; }
+            // Lifecycle must survive an early-output flood. Its missing output
+            // is represented by the gap event when attachment completes.
+            pending.events.retain(|event| !matches!(event, ServerEvent::ProjectTerminalOutput { .. }));
+            while pending.events.len() >= 512 { pending.events.pop_front(); }
+            pending.bytes = pending.events.len() * 32;
+        }
+        pending.bytes += size;
+        pending.events.push_back(event);
+    }
 }
 
 struct ProjectTerminalRecord {
     descriptor: ProjectTerminal,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: Arc<project_terminal_io::Writer>,
+    output_done: Arc<AtomicBool>,
     child: Box<dyn portable_pty::Child + Send>,
 }
 
@@ -482,11 +550,15 @@ impl RuntimeState {
             remote_launching: HashSet::new(),
             terminals: HashMap::new(),
             terminal_by_project: HashMap::new(),
+            terminal_opening: HashSet::new(),
+            terminal_closing: HashSet::new(),
             subscribers: Vec::new(),
             event_replay: VecDeque::new(),
             event_replay_bytes: 0,
             remote_reconcilers: HashSet::new(),
             remote_event_cursors: HashMap::new(),
+            remote_snapshot_cursors: HashMap::new(),
+            remote_terminal_attachments: HashMap::new(),
             attention_subscribers: Vec::new(),
             next_sequence: 1,
             instance_id: uuid::Uuid::new_v4(),
@@ -499,6 +571,7 @@ impl RuntimeState {
             remote_connections: ssh_remote::RemoteConnectionManager::default(),
             remote_agent_hosts: HashMap::new(),
             remote_terminal_hosts: HashMap::new(),
+            remote_terminal_by_project: HashMap::new(),
             setup_terminals: HashMap::new(),
             remote_attention_hosts: HashMap::new(),
             remote_event_subscriptions: HashSet::new(),
@@ -511,6 +584,7 @@ impl RuntimeState {
             remote_runtime,
             remote_maintenance,
             remote_mutations: 0,
+            terminal_cleanup_active: false,
         })
     }
 
@@ -540,6 +614,7 @@ impl RuntimeState {
             "attention_stream_v1".to_owned(),
             "transcript_pagination_v1".to_owned(),
             "project_files_v1".to_owned(),
+            "project_terminal_io_v1".to_owned(),
             "persistent_attention_read_v1".to_owned(),
             "always_on_web_access_v1".to_owned(),
             "ssh_remote_runtime_v1".to_owned(),
@@ -652,6 +727,7 @@ impl RuntimeState {
                 | ServerEvent::AttentionRead { .. }
         );
         let envelope = Envelope::new(SequencedEvent {
+            subscription_reset: false,
             epoch: self.instance_id,
             sequence: self.next_sequence,
             event,
@@ -670,8 +746,10 @@ impl RuntimeState {
         }
         let mut live = Vec::new();
         for tx in self.subscribers.drain(..) {
-            if tx.try_send(line.clone()).is_ok() {
-                live.push(tx);
+            match tx.try_send(line.clone()) {
+                Ok(()) => live.push(tx),
+                Err(mpsc::TrySendError::Full(_)) => eprintln!("runtime_subscriber_disconnected reason=overflow sequence={}", self.next_sequence - 1),
+                Err(mpsc::TrySendError::Disconnected(_)) => {},
             }
         }
         self.subscribers = live;
@@ -715,6 +793,9 @@ impl RuntimeState {
 
 #[derive(serde::Serialize)]
 struct SequencedEvent {
+    // True only for a subscription baseline when replay could not be used.
+    // Broadcast snapshots remain ordinary contiguous events.
+    subscription_reset: bool,
     epoch: Uuid,
     sequence: u64,
     event: ServerEvent,
@@ -820,7 +901,13 @@ fn start_remote_reconciler(state: Arc<Mutex<RuntimeState>>) {
                             if restarted {
                                 connections.disconnect(&alias);
                                 state.lock().unwrap().remote_event_cursors.remove(&alias);
-                                state.lock().unwrap().remote_terminal_hosts.retain(|_, host| host != &alias);
+                                {
+                                    let mut locked = state.lock().unwrap();
+                                    locked.remote_terminal_hosts.retain(|_, host| host != &alias);
+                                    let live = locked.remote_terminal_hosts.keys().copied().collect::<HashSet<_>>();
+                                    locked.remote_terminal_by_project.retain(|_, id| live.contains(id));
+                                    locked.remote_terminal_attachments.remove(&alias);
+                                }
                                 state.lock().unwrap().broadcast(ServerEvent::RemoteRuntimeRestarted { alias: alias.clone() });
                             }
                             reconcile_remote_snapshot(
@@ -859,6 +946,67 @@ fn start_remote_reconciler(state: Arc<Mutex<RuntimeState>>) {
     });
 }
 
+fn apply_remote_stream_event(
+    state: &Arc<Mutex<RuntimeState>>, alias: &str, epoch: Uuid, sequence: u64,
+    event: ServerEvent, output_gap: bool,
+) {
+    let mut guard = state.lock().unwrap();
+    // A poll may have installed a newer baseline while this stream was
+    // replaying. Never roll its state back or accept an old daemon epoch.
+    if guard
+        .remote_epochs
+        .get(alias)
+        .is_some_and(|known| *known != epoch)
+    {
+        return;
+    }
+    if !output_gap && guard
+        .remote_event_cursors
+        .get(alias)
+        .is_some_and(|(known, seq)| *known == epoch && *seq >= sequence)
+    {
+        return;
+    }
+    let terminal_event = matches!(&event, ServerEvent::ProjectTerminalOutput { .. }
+        | ServerEvent::ProjectTerminalExited { .. } | ServerEvent::ProjectTerminalOutputGap { .. }
+        | ServerEvent::ProjectTerminalFailed { .. });
+    if !terminal_event && !matches!(&event, ServerEvent::SnapshotReplaced(_))
+        && guard.remote_snapshot_cursors.get(alias).is_some_and(|(known, seq)| *known == epoch && *seq >= sequence) {
+        guard.remote_event_cursors.insert(alias.to_owned(), (epoch, sequence));
+        return;
+    }
+    if let ServerEvent::SnapshotReplaced(snapshot) = event {
+        // Only failed replay loses output; ordinary remote snapshots do not.
+        let ids = guard.remote_terminal_hosts.iter().filter_map(|(id, host)| (host == alias).then_some(*id)).collect::<Vec<_>>();
+        if output_gap {
+            for terminal_id in ids { guard.broadcast(ServerEvent::ProjectTerminalOutputGap { terminal_id }); }
+        }
+
+        let projects = guard
+            .projects
+            .values()
+            .filter(|project| {
+                ssh_remote::remote_alias(project) == Some(alias)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let task_generation = *guard.remote_task_generation.get(alias).unwrap_or(&0);
+        reconcile_remote_snapshot_locked(
+            &mut guard,
+            alias,
+            &projects,
+            epoch,
+            snapshot,
+            task_generation,
+        );
+    } else {
+        forward_remote_event_locked(&mut guard, alias, event);
+    }
+    guard
+        .remote_event_cursors
+        .insert(alias.to_owned(), (epoch, sequence));
+}
+
 fn ensure_remote_event_subscription(state: &Arc<Mutex<RuntimeState>>, alias: &str) {
     let connections = {
         let mut state = state
@@ -873,48 +1021,8 @@ fn ensure_remote_event_subscription(state: &Arc<Mutex<RuntimeState>>, alias: &st
     let alias_for_thread = alias.to_owned();
     thread::spawn(move || {
         let alias_for_event = alias_for_thread.clone();
-        let result = connections.stream_events(&alias_for_thread, |epoch, sequence, event| {
-            let mut guard = state_for_events.lock().unwrap();
-            // A poll may have installed a newer baseline while this stream was
-            // replaying. Never roll its state back or accept an old daemon epoch.
-            if guard
-                .remote_epochs
-                .get(&alias_for_event)
-                .is_some_and(|known| *known != epoch)
-            {
-                return;
-            }
-            if guard
-                .remote_event_cursors
-                .get(&alias_for_event)
-                .is_some_and(|(known, seq)| *known == epoch && *seq >= sequence)
-            {
-                return;
-            }
-            if let ServerEvent::SnapshotReplaced(snapshot) = event {
-                let projects = guard
-                    .projects
-                    .values()
-                    .filter(|project| {
-                        ssh_remote::remote_alias(project) == Some(alias_for_event.as_str())
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let task_generation = *guard.remote_task_generation.get(&alias_for_event).unwrap_or(&0);
-                reconcile_remote_snapshot_locked(
-                    &mut guard,
-                    &alias_for_event,
-                    &projects,
-                    epoch,
-                    snapshot,
-                    task_generation,
-                );
-            } else {
-                forward_remote_event_locked(&mut guard, &alias_for_event, event);
-            }
-            guard
-                .remote_event_cursors
-                .insert(alias_for_event.clone(), (epoch, sequence));
+        let result = connections.stream_events(&alias_for_thread, |epoch, sequence, event, output_gap| {
+            apply_remote_stream_event(&state_for_events, &alias_for_event, epoch, sequence, event, output_gap);
         });
         let mut state = state_for_events
             .lock()
@@ -1054,23 +1162,25 @@ fn forward_remote_event_locked(state: &mut RuntimeState, alias: &str, event: Ser
                 .insert(request.id, request.clone());
             state.broadcast(ServerEvent::PermissionRequested(request));
         }
-        ServerEvent::ProjectTerminalOutput { terminal_id, data } => {
-            if state
-                .remote_terminal_hosts
-                .get(&terminal_id)
-                .is_some_and(|host| host == alias)
-            {
-                state.broadcast(ServerEvent::ProjectTerminalOutput { terminal_id, data });
+        event @ (ServerEvent::ProjectTerminalOutput { .. }
+            | ServerEvent::ProjectTerminalExited { .. }
+            | ServerEvent::ProjectTerminalOutputGap { .. } | ServerEvent::ProjectTerminalFailed { .. }) => {
+            let id = match &event {
+                ServerEvent::ProjectTerminalOutput { terminal_id, .. }
+                | ServerEvent::ProjectTerminalExited { terminal_id }
+                | ServerEvent::ProjectTerminalOutputGap { terminal_id }
+                    | ServerEvent::ProjectTerminalFailed { terminal_id } => *terminal_id,
+                _ => unreachable!(),
+            };
+            if state.remote_terminal_hosts.get(&id).is_some_and(|host| host == alias) {
+                if matches!(&event, ServerEvent::ProjectTerminalExited { .. }) {
+                    state.remote_terminal_hosts.remove(&id);
+                    state.remote_terminal_by_project.retain(|_, terminal| *terminal != id);
+                }
+                state.broadcast(event);
+            } else {
+                state.buffer_terminal_attachment(alias, event);
             }
-        }
-        ServerEvent::ProjectTerminalExited { terminal_id }
-            if state
-                .remote_terminal_hosts
-                .get(&terminal_id)
-                .is_some_and(|host| host == alias) =>
-        {
-            state.remote_terminal_hosts.remove(&terminal_id);
-            state.broadcast(ServerEvent::ProjectTerminalExited { terminal_id });
         }
         // Snapshots and attention are reconciled authoritatively by the
         // bounded poller. Agent, permission, and terminal events need low
@@ -1134,14 +1244,16 @@ fn reconcile_remote_snapshot_locked(
         .map(|project| (project.id, project))
         .collect::<HashMap<_, _>>();
     if state
-        .remote_event_cursors
+        .remote_snapshot_cursors
         .get(alias)
         .is_some_and(|(seen_epoch, seq)| *seen_epoch == epoch && *seq > snapshot.event_sequence)
+        || state.remote_event_cursors.get(alias)
+            .is_some_and(|(seen_epoch, seq)| *seen_epoch == epoch && *seq > snapshot.event_sequence)
     {
         return;
     }
     state
-        .remote_event_cursors
+        .remote_snapshot_cursors
         .insert(alias.to_owned(), (epoch, snapshot.event_sequence));
     for project in &snapshot.projects {
         if project_ids.contains(&project.id) {
@@ -1494,7 +1606,7 @@ fn subscribe_since(
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (tx, rx) = mpsc::sync_channel::<String>(2048);
-    let initial = {
+    let (initial, ready) = {
         let mut guard = state.lock().unwrap();
         let last = guard.next_sequence.saturating_sub(1);
         let can_replay = cursor.is_some_and(|(epoch, sequence)| {
@@ -1518,6 +1630,7 @@ fn subscribe_since(
         } else {
             vec![
                 serde_json::to_string(&Envelope::new(SequencedEvent {
+                    subscription_reset: true,
                     epoch: guard.instance_id,
                     sequence: last,
                     event: ServerEvent::SnapshotReplaced(guard.snapshot()),
@@ -1526,12 +1639,18 @@ fn subscribe_since(
             ]
         };
         guard.subscribers.push(tx);
-        initial
+        let ready = serde_json::to_string(&Envelope::new(SequencedEvent {
+            subscription_reset: false,
+            epoch: guard.instance_id, sequence: last, event: ServerEvent::Heartbeat,
+        })).map_err(io::Error::other)?;
+        (initial, ready)
     };
     for line in initial {
         stream.write_all(line.as_bytes())?;
         stream.write_all(b"\n")?;
     }
+    stream.write_all(ready.as_bytes())?;
+    stream.write_all(b"\n")?;
     stream.flush()?;
     loop {
         let line = match rx.recv_timeout(Duration::from_secs(10)) {
@@ -1540,6 +1659,7 @@ fn subscribe_since(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let guard = state.lock().unwrap();
                 serde_json::to_string(&Envelope::new(SequencedEvent {
+                    subscription_reset: false,
                     epoch: guard.instance_id,
                     sequence: guard.next_sequence.saturating_sub(1),
                     event: ServerEvent::Heartbeat,
@@ -1561,6 +1681,7 @@ fn subscribe_attention(mut stream: UnixStream, state: Arc<Mutex<RuntimeState>>) 
             .expect("runtime state lock should not be poisoned");
         state.attention_subscribers.push(tx);
         let envelope = Envelope::new(SequencedEvent {
+            subscription_reset: false,
             epoch: state.instance_id,
             sequence: state.next_sequence.saturating_sub(1),
             event: ServerEvent::AttentionSnapshotReplaced(state.attention.clone()),
@@ -2271,8 +2392,10 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
             columns,
             rows,
         } => open_project_terminal_for_target(state, project_id, columns, rows),
-        ClientRequest::WriteProjectTerminal { terminal_id, data } => {
-            write_project_terminal_for_target(state, terminal_id, data)
+        ClientRequest::GetProjectTerminalStatus { project_id } => project_terminal_status_for_target(state, project_id),
+        ClientRequest::ResumeProjectTerminalInput { terminal_id } => resume_project_terminal_for_target(state, terminal_id),
+        ClientRequest::WriteProjectTerminal { terminal_id, data, expires_at_ms } => {
+            write_project_terminal_for_target(state, terminal_id, data, expires_at_ms)
         }
         ClientRequest::ResizeProjectTerminal {
             terminal_id,
@@ -2869,31 +2992,34 @@ fn open_project_terminal_for_target(
         .expect("runtime state lock should not be poisoned")
         .remote_connections
         .clone();
-    match connections.request(
+    if !connections.wait_for_terminal_events(&alias) {
+        return protocol_error("terminal_events_connecting", "The remote output connection is still starting. Reconnect before opening a shell.");
+    }
+    state.lock().unwrap().begin_terminal_attachment(&alias);
+    let response = connections.request(
         &alias,
         ClientRequest::OpenProjectTerminal {
             project_id,
             columns,
             rows,
         },
-    ) {
-        Ok(ServerResponse::ProjectTerminal(terminal)) => {
-            state
-                .lock()
-                .expect("runtime state lock should not be poisoned")
-                .remote_terminal_hosts
-                .insert(terminal.id, alias);
-            ServerResponse::ProjectTerminal(terminal)
+    );
+    let response = match response {
+        Ok(ServerResponse::ProjectTerminal(t)) if t.project_id != project_id => {
+            Ok(protocol_error("terminal_identity_mismatch", "The remote runtime returned a terminal for another project."))
         }
-        Ok(response) => response,
-        Err(error) => protocol_error("remote_unavailable", error.to_string()),
-    }
+        other => other,
+    };
+    let descriptor = match &response { Ok(ServerResponse::ProjectTerminal(t)) => Some(t), _ => None };
+    state.lock().unwrap().finish_terminal_attachment(&alias, descriptor);
+    response.unwrap_or_else(|error| protocol_error("remote_unavailable", error.to_string()))
 }
 
 fn write_project_terminal_for_target(
     state: Arc<Mutex<RuntimeState>>,
     terminal_id: Uuid,
     data: Vec<u8>,
+    expires_at_ms: Option<i64>,
 ) -> ServerResponse {
     let remote = {
         let state = state
@@ -2909,11 +3035,11 @@ fn write_project_terminal_for_target(
         return connections
             .request(
                 &alias,
-                ClientRequest::WriteProjectTerminal { terminal_id, data },
+                ClientRequest::WriteProjectTerminal { terminal_id, data, expires_at_ms },
             )
             .unwrap_or_else(|error| protocol_error("remote_unavailable", error.to_string()));
     }
-    write_project_terminal(state, terminal_id, data)
+    write_project_terminal(state, terminal_id, data, expires_at_ms)
 }
 
 fn resize_project_terminal_for_target(
@@ -2952,18 +3078,25 @@ fn close_project_terminal_for_target(
     terminal_id: Uuid,
 ) -> ServerResponse {
     let remote = {
-        let mut state = state
+        let state = state
             .lock()
             .expect("runtime state lock should not be poisoned");
         state
             .remote_terminal_hosts
-            .remove(&terminal_id)
+            .get(&terminal_id).cloned()
             .map(|alias| (alias, state.remote_connections.clone()))
     };
     if let Some((alias, connections)) = remote {
-        return connections
-            .request(&alias, ClientRequest::CloseProjectTerminal { terminal_id })
+        let response = connections.request(&alias, ClientRequest::CloseProjectTerminal { terminal_id })
             .unwrap_or_else(|error| protocol_error("remote_unavailable", error.to_string()));
+        if matches!(response, ServerResponse::Accepted) {
+            let mut locked = state.lock().unwrap();
+            if locked.remote_terminal_hosts.remove(&terminal_id).is_some() {
+                locked.remote_terminal_by_project.retain(|_, id| *id != terminal_id);
+                locked.broadcast(ServerEvent::ProjectTerminalExited { terminal_id });
+            }
+        }
+        return response;
     }
     close_project_terminal(state, terminal_id)
 }
@@ -3748,138 +3881,144 @@ fn terminal_size(columns: u16, rows: u16) -> PtySize {
 
 fn open_project_terminal(
     state: Arc<Mutex<RuntimeState>>,
-    project_id: ditch_core::ProjectId,
+    project_id: ProjectId,
     columns: u16,
     rows: u16,
 ) -> ServerResponse {
-    let (project_root, existing) = {
-        let mut state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        state.reap_project_terminals();
-        let project = state
-            .projects
-            .values()
-            .find(|project| project.id == project_id);
-        let Some(project) = project else {
+    // Reserve creation per project without holding the runtime lock during spawn.
+    let project_root = {
+        let mut locked = state.lock().unwrap();
+        locked.reap_project_terminals();
+        let Some(project) = locked.projects.values().find(|p| p.id == project_id) else {
             return protocol_error("project_not_found", "The selected project no longer exists");
         };
-        let existing = state
-            .terminal_by_project
-            .get(&project_id)
-            .and_then(|id| state.terminals.get(id))
-            .map(|record| record.descriptor.clone());
-        (project.root.clone(), existing)
+        let root = project.root.clone();
+        if locked.terminal_by_project.get(&project_id).and_then(|id| locked.terminals.get(id))
+            .is_some_and(|t| t.output_done.load(Ordering::Acquire)) {
+            return protocol_error("terminal_output_unavailable", "The existing shell's output ended. Reconnect to inspect it, or explicitly Restart Terminal.");
+        }
+        if let Some(existing) = locked.terminal_by_project.get(&project_id).and_then(|id| locked.terminals.get(id)).map(|t| t.descriptor.clone()) {
+            // A fresh view has no historical output. This is not a gap in an
+            // attached stream and must not invalidate other attached views.
+            return ServerResponse::ProjectTerminal(existing);
+        }
+        if !locked.terminal_opening.insert(project_id) {
+            return protocol_error("terminal_opening", "The project shell is already opening. Retry shortly.");
+        }
+        root
     };
-    if let Some(existing) = existing {
-        return ServerResponse::ProjectTerminal(existing);
+    struct Opening(Arc<Mutex<RuntimeState>>, ProjectId);
+    impl Drop for Opening {
+        fn drop(&mut self) { self.0.lock().unwrap().terminal_opening.remove(&self.1); }
     }
-
+    let _opening = Opening(state.clone(), project_id);
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
-    let pty_system = native_pty_system();
-    let pair = match pty_system.openpty(terminal_size(columns, rows)) {
+    let pair = match native_pty_system().openpty(terminal_size(columns, rows)) {
         Ok(pair) => pair,
         Err(error) => return protocol_error("terminal_open_failed", error.to_string()),
+    };
+    let writer = match pair.master.as_raw_fd().ok_or_else(|| io::Error::other("PTY has no Unix descriptor"))
+        .and_then(project_terminal_io::Writer::new) {
+        Ok(writer) => Arc::new(writer),
+        Err(error) => return protocol_error("terminal_writer_failed", error.to_string()),
+    };
+    let mut reader = match writer.reader() {
+        Ok(reader) => reader,
+        Err(error) => return protocol_error("terminal_reader_failed", error.to_string()),
     };
     let mut command = CommandBuilder::new(&shell);
     command.arg("-l");
     command.cwd(&project_root);
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
-    let mut child = match pair.slave.spawn_command(command) {
+    let child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => return protocol_error("terminal_spawn_failed", error.to_string()),
     };
     drop(pair.slave);
-    let writer = match pair.master.take_writer() {
-        Ok(writer) => writer,
-        Err(error) => return protocol_error("terminal_writer_failed", error.to_string()),
-    };
-    let reader = match pair.master.try_clone_reader() {
-        Ok(reader) => reader,
-        Err(error) => return protocol_error("terminal_reader_failed", error.to_string()),
-    };
-    let terminal = ProjectTerminal {
-        id: uuid::Uuid::new_v4(),
-        project_id,
-        shell: shell.clone(),
-    };
+    let terminal = ProjectTerminal { id: Uuid::new_v4(), project_id, shell };
     let terminal_id = terminal.id;
-    let output_state = Arc::clone(&state);
+    let output_done = Arc::new(AtomicBool::new(false));
+    {
+        let mut locked = state.lock().unwrap();
+        locked.terminal_by_project.insert(project_id, terminal_id);
+        locked.terminals.insert(terminal_id, ProjectTerminalRecord {
+            descriptor: terminal.clone(),
+            master: Arc::new(Mutex::new(pair.master)),
+            writer,
+            output_done: output_done.clone(),
+            child,
+        });
+    }
     thread::spawn(move || {
-        let mut reader = reader;
         let mut buffer = [0_u8; 8192];
         loop {
-            match std::io::Read::read(&mut reader, &mut buffer) {
-                Ok(0) | Err(_) => break,
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
                 Ok(bytes) => {
-                    let mut state = output_state
-                        .lock()
-                        .expect("runtime state lock should not be poisoned");
-                    state.broadcast(ServerEvent::ProjectTerminalOutput {
-                        terminal_id,
-                        data: buffer[..bytes].to_vec(),
-                    });
+                    let mut locked = state.lock().unwrap();
+                    if !locked.terminals.contains_key(&terminal_id) { break; }
+                    locked.broadcast(ServerEvent::ProjectTerminalOutput { terminal_id, data: buffer[..bytes].to_vec() });
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if !state.lock().unwrap().terminals.contains_key(&terminal_id) { break; }
+                    use std::os::fd::AsRawFd;
+                    let mut descriptor = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    unsafe { libc::poll(&mut descriptor, 1, 100); }
+                }
+                Err(error) => {
+                    // Linux PTYs report EIO when their slave closes.
+                    if error.raw_os_error() != Some(libc::EIO) {
+                        eprintln!("terminal_reader terminal={terminal_id} error_kind={:?}", error.kind());
+                    }
+                    break;
                 }
             }
         }
-        let mut state = output_state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        state.broadcast(ServerEvent::ProjectTerminalExited { terminal_id });
+        output_done.store(true, Ordering::Release);
+        let mut reported = false;
+        loop {
+            let mut locked = state.lock().unwrap();
+            let Some(terminal) = locked.terminals.get_mut(&terminal_id) else { break; };
+            if matches!(terminal.child.try_wait(), Ok(Some(_))) {
+                locked.remove_project_terminal(terminal_id);
+                break;
+            }
+            if !reported {
+                terminal.writer.suspend();
+                locked.broadcast(ServerEvent::ProjectTerminalFailed { terminal_id });
+                reported = true;
+            }
+            drop(locked);
+            // Retain authority over a still-running shell after an I/O failure.
+            // Only explicit close/restart may terminate its work.
+            thread::sleep(Duration::from_millis(100));
+        }
     });
-
-    let mut state = state
-        .lock()
-        .expect("runtime state lock should not be poisoned");
-    // A request can race with another UI connection. Keep the first terminal
-    // for the project and terminate this just-created duplicate safely.
-    if let Some(existing_id) = state.terminal_by_project.get(&project_id).copied()
-        && let Some(existing) = state.terminals.get(&existing_id)
-    {
-        let _ = child.kill();
-        return ServerResponse::ProjectTerminal(existing.descriptor.clone());
-    }
-    state.terminal_by_project.insert(project_id, terminal_id);
-    state.terminals.insert(
-        terminal_id,
-        ProjectTerminalRecord {
-            descriptor: terminal.clone(),
-            master: Arc::new(Mutex::new(pair.master)),
-            writer: Arc::new(Mutex::new(writer)),
-            child,
-        },
-    );
     ServerResponse::ProjectTerminal(terminal)
 }
 
 fn write_project_terminal(
     state: Arc<Mutex<RuntimeState>>,
-    terminal_id: uuid::Uuid,
+    terminal_id: Uuid,
     data: Vec<u8>,
+    expires_at_ms: Option<i64>,
 ) -> ServerResponse {
-    let writer = {
-        let state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        state
-            .terminals
-            .get(&terminal_id)
-            .map(|record| Arc::clone(&record.writer))
-    };
+    let writer = state.lock().unwrap().terminals.get(&terminal_id).map(|t| t.writer.clone());
     let Some(writer) = writer else {
-        return protocol_error(
-            "terminal_not_found",
-            "The terminal session is no longer active",
-        );
+        return protocol_error("terminal_not_found", "The terminal session is no longer active");
     };
-    match writer
-        .lock()
-        .expect("terminal writer lock should not be poisoned")
-        .write_all(&data)
-    {
+    let remaining = expires_at_ms.map(|until| until.saturating_sub(Utc::now().timestamp_millis())).unwrap_or(2000);
+    if remaining <= 0 { return protocol_error("terminal_write_expired", "Input expired before dispatch; it was not sent"); }
+    let deadline = Instant::now() + Duration::from_millis(remaining as u64).min(project_terminal_io::WRITE_TIMEOUT);
+    let start = Instant::now();
+    match writer.write(&data, deadline) {
         Ok(()) => ServerResponse::Accepted,
-        Err(error) => protocol_error("terminal_write_failed", error.to_string()),
+        Err(code) => {
+            eprintln!("terminal_write terminal={terminal_id} elapsed_ms={} outcome={code}", start.elapsed().as_millis());
+            protocol_error(code, "Terminal input stopped. Reconnect and check the shell before resuming; input will not be replayed.")
+        }
     }
 }
 
@@ -3914,24 +4053,76 @@ fn resize_project_terminal(
     }
 }
 
-fn close_project_terminal(
-    state: Arc<Mutex<RuntimeState>>,
-    terminal_id: uuid::Uuid,
-) -> ServerResponse {
-    let mut terminal = {
-        let mut state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        let Some(terminal) = state.terminals.remove(&terminal_id) else {
-            return ServerResponse::Accepted;
-        };
-        state
-            .terminal_by_project
-            .remove(&terminal.descriptor.project_id);
-        terminal
+fn close_project_terminal(state: Arc<Mutex<RuntimeState>>, terminal_id: Uuid) -> ServerResponse {
+    match close_project_terminal_sessions(&state, &[terminal_id]) {
+        Ok(()) => ServerResponse::Accepted,
+        Err(error) => protocol_error("terminal_close_failed", error.to_string()),
+    }
+}
+
+fn project_terminal_status_for_target(state: Arc<Mutex<RuntimeState>>, project_id: ProjectId) -> ServerResponse {
+    let Some(project) = project_by_id(&state, project_id) else {
+        return protocol_error("project_not_found", "The selected project no longer exists");
     };
-    let _ = terminal.child.kill();
-    ServerResponse::Accepted
+    if let Some(alias) = ssh_remote::remote_alias(&project) {
+        state.lock().unwrap().begin_terminal_attachment(alias);
+        ensure_remote_event_subscription(&state, alias);
+        let connections = state.lock().unwrap().remote_connections.clone();
+        if !connections.wait_for_terminal_events(alias) {
+            state.lock().unwrap().finish_terminal_attachment(alias, None);
+            return protocol_error("terminal_events_connecting", "The remote output connection is still reconnecting. Retry shortly.");
+        }
+        let response = match connections.request(alias, ClientRequest::GetProjectTerminalStatus { project_id }) {
+            Ok(ServerResponse::ProjectTerminalStatus { terminal: Some(ref t), .. }) if t.project_id != project_id => {
+                Ok(protocol_error("terminal_identity_mismatch", "The remote runtime returned a terminal for another project."))
+            }
+            other => other,
+        };
+        let descriptor = match &response {
+            Ok(ServerResponse::ProjectTerminalStatus { terminal, .. }) => terminal.as_ref(), _ => None
+        };
+        {
+            let mut locked = state.lock().unwrap();
+            if matches!(&response, Ok(ServerResponse::ProjectTerminalStatus { terminal: None, .. })) {
+                if let Some(old) = locked.remote_terminal_by_project.remove(&project_id) {
+                    locked.remote_terminal_hosts.remove(&old);
+                }
+            }
+            locked.finish_terminal_attachment(alias, descriptor);
+        }
+        return response.unwrap_or_else(|e| protocol_error("remote_unavailable", e.to_string()));
+    }
+    let mut locked = state.lock().unwrap();
+    locked.reap_project_terminals();
+    let terminal = locked.terminal_by_project.get(&project_id).and_then(|id| locked.terminals.get(id));
+    ServerResponse::ProjectTerminalStatus {
+        terminal: terminal.map(|t| t.descriptor.clone()),
+        input_suspended: terminal.is_some_and(|t| t.writer.suspended()),
+        output_available: terminal.is_some_and(|t| !t.output_done.load(Ordering::Acquire)),
+    }
+}
+
+fn resume_project_terminal_for_target(state: Arc<Mutex<RuntimeState>>, terminal_id: Uuid) -> ServerResponse {
+    let (remote, connections, writer) = {
+        let locked = state.lock().unwrap();
+        if locked.terminal_closing.contains(&terminal_id) {
+            return protocol_error("terminal_busy", "Terminal cleanup is still completing.");
+        }
+        if locked.terminals.get(&terminal_id).is_some_and(|t| t.output_done.load(Ordering::Acquire)) {
+            return protocol_error("terminal_output_unavailable", "The shell output stream ended. Restart Terminal to replace it.");
+        }
+        (locked.remote_terminal_hosts.get(&terminal_id).cloned(), locked.remote_connections.clone(),
+         locked.terminals.get(&terminal_id).map(|t| t.writer.clone()))
+    };
+    if let Some(alias) = remote {
+        return connections.request(&alias, ClientRequest::ResumeProjectTerminalInput { terminal_id })
+            .unwrap_or_else(|e| protocol_error("remote_unavailable", e.to_string()));
+    }
+    match writer.map(|w| w.resume()) {
+        Some(Ok(())) => ServerResponse::Accepted,
+        Some(Err(code)) => protocol_error(code, "The previous write has not finished. Retry shortly."),
+        None => protocol_error("terminal_not_found", "The terminal session is no longer active"),
+    }
 }
 
 fn discover_codex_models(

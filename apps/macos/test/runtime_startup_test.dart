@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:the_ditch/main.dart';
 import 'package:the_ditch/data/runtime_models.dart';
+import 'package:the_ditch/design_system/ditch_theme.dart';
+import 'package:xterm/xterm.dart';
 
 class _UnavailableRuntime extends DitchRuntimeClient {
   int statusRequests = 0;
@@ -71,7 +74,161 @@ class _ConnectedRuntime extends DitchRuntimeClient {
   Future<Map<String, dynamic>> request(Object body) async => {};
 }
 
+class _TerminalRuntime extends _ConnectedRuntime {
+  int opens = 0;
+  int closes = 0;
+  String terminalId = 'terminal';
+  final snapshotBody = <String, dynamic>{
+    'projects': [
+      {'id': 'local', 'name': 'Local fixture', 'root': '/tmp/local-fixture'},
+      {
+        'id': 'remote',
+        'name': 'Remote fixture',
+        'root': '/tmp/remote-fixture',
+        'execution_target': {
+          'kind': 'remote',
+          'remote_machine_id': 'host',
+          'ssh_host_alias': 'fixture',
+        },
+      },
+    ],
+    'agents': [],
+    'attention': [],
+  };
+
+  @override
+  Future<Map<String, dynamic>> snapshot() async => {'Snapshot': snapshotBody};
+  @override
+  Future<Map<String, dynamic>> openProjectTerminal({
+    required String projectId,
+    required int columns,
+    required int rows,
+  }) async {
+    opens++;
+    terminalId = 'terminal-$opens';
+    return {
+      'ProjectTerminal': {
+        'id': terminalId,
+        'project_id': projectId,
+        'shell': 'sh',
+      },
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> projectTerminalStatus(
+    String projectId,
+  ) async => {
+    'ProjectTerminalStatus': {
+      'terminal': {'id': terminalId, 'project_id': projectId, 'shell': 'sh'},
+      'input_suspended': false,
+      'output_available': true,
+    },
+  };
+  @override
+  Future<void> resizeProjectTerminal(
+    String terminalId,
+    int columns,
+    int rows,
+  ) async {}
+  @override
+  Future<void> closeProjectTerminal(String id) async {
+    closes++;
+    streams.single.add({
+      'event': {
+        'ProjectTerminalExited': {'terminal_id': id},
+      },
+    });
+  }
+}
+
 void main() {
+  testWidgets(
+    'background snapshots preserve the mounted terminal and restart rejects old-session output',
+    (tester) async {
+      const channel = MethodChannel('the_ditch/application');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'runtimeAvailable' ? true : null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final client = _TerminalRuntime();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: DitchTheme.dark(),
+          home: CommandCenterScreen(
+            runtimeClient: client,
+            deploymentEnvironment: 'staging',
+          ),
+        ),
+      );
+      await tester.pump();
+      client.streams.single.add({'event': 'Heartbeat'});
+      await tester.pump();
+      await tester.pump();
+      final view = find.byType(TerminalView);
+      expect(view, findsOneWidget);
+      final terminal = tester.widget<TerminalView>(view).terminal;
+      terminal.write('\x1b[31mred\x1b[0m\r\nnext line');
+      final cursor = (terminal.buffer.cursorX, terminal.buffer.cursorY);
+      final color = terminal.buffer.lines[0].getForeground(0);
+      final rect = tester.getRect(view);
+      for (var i = 0; i < 100; i++) {
+        client.streams.single.add({
+          'event': {'SnapshotReplaced': client.snapshotBody},
+        });
+        await tester.pump(const Duration(seconds: 3));
+      }
+      expect(tester.widget<TerminalView>(view).terminal, same(terminal));
+      expect((terminal.buffer.cursorX, terminal.buffer.cursorY), cursor);
+      expect(terminal.buffer.lines[0].getForeground(0), color);
+      expect(terminal.buffer.lines[0].getText(), startsWith('red'));
+      expect(terminal.buffer.lines[1].getText(), startsWith('next line'));
+      expect(tester.getRect(view), rect);
+      expect(client.opens, 1);
+      final oldId = client.terminalId;
+      await tester.tap(find.byKey(const Key('terminal-restart')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Restart Terminal'));
+      await tester.pumpAndSettle();
+      expect(client.closes, 1);
+      expect(client.opens, 2);
+      final fresh = tester.widget<TerminalView>(view).terminal;
+      expect(fresh, isNot(same(terminal)));
+      client.streams.single.add({
+        'event': {
+          'ProjectTerminalOutput': {
+            'terminal_id': oldId,
+            'data': utf8.encode('STALE'),
+          },
+        },
+      });
+      client.streams.single.add({
+        'event': {
+          'ProjectTerminalOutput': {
+            'terminal_id': client.terminalId,
+            'data': utf8.encode('NEW'),
+          },
+        },
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 17));
+      expect(fresh.buffer.lines[0].getText(), startsWith('NEW'));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(client.streams.single.close());
+    },
+  );
+
   testWidgets('late readiness cannot erase a rejected event subscription', (
     tester,
   ) async {
