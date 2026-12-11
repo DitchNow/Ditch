@@ -61,6 +61,8 @@ pub enum ClientRequest {
     RejoinAgent {
         agent_id: AgentId,
         after_sequence: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_turn_ids: Vec<Uuid>,
     },
     SubscribeAttention,
     ListAgentMessages {
@@ -393,6 +395,8 @@ pub enum ServerResponse {
         next_sequence: u64,
         has_more: bool,
         permissions: Vec<PermissionRequest>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        turn_timings: Vec<ditch_core::AgentTurnTiming>,
     },
     HostIdentity(HostIdentityStatus),
     CommercialOffers(ditch_upgrade::CommercialOfferCatalog),
@@ -643,6 +647,10 @@ pub enum AgentChatRole {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentChatMessage {
     pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<Uuid>,
     pub role: AgentChatRole,
     pub text: String,
     pub created_at: DateTime<Utc>,
@@ -660,6 +668,8 @@ pub struct AgentMessagePage {
     pub messages: Vec<SequencedAgentMessage>,
     pub next_before_sequence: Option<u64>,
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_timings: Vec<ditch_core::AgentTurnTiming>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -691,6 +701,8 @@ pub enum ServerEvent {
     AgentStreamingText {
         agent_id: AgentId,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<DateTime<Utc>>,
     },
     SkillsChanged {
         project_id: Option<ProjectId>,

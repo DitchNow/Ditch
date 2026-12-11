@@ -845,7 +845,23 @@ class AgentSession {
   int latestMessageSequence = 0;
   String? historyError;
   String streamingText = '';
+  DateTime? streamingCreatedAt;
+  final Map<String, AgentTurnTiming> turnTimings = {};
   List<Map<String, dynamic>> attachedSkills;
+
+  Set<String> get pendingTurnIds => {
+    for (final message in messages)
+      if (message.turnId case final id? when !turnTimings.containsKey(id)) id,
+  };
+
+  void mergeTurnTimings(Object? values) {
+    if (values is! List) return;
+    for (final value in values) {
+      if (AgentTurnTiming.fromRuntime(value) case final timing?) {
+        turnTimings[timing.turnId] = timing;
+      }
+    }
+  }
 
   String get displayName => sessionDisplayName(
     userTitle,
@@ -893,6 +909,7 @@ void reconcileAgentSession(List<AgentSession> sessions, AgentSession incoming) {
   existing.lastVisibleAction = incoming.lastVisibleAction;
   existing.canStop = incoming.canStop;
   existing.updatedAt = incoming.updatedAt;
+  existing.turnTimings.addAll(incoming.turnTimings);
   sessions.removeWhere(
     (session) =>
         session.localId == incoming.localId && !identical(session, existing),
@@ -1041,11 +1058,54 @@ enum ChatMessageRole { user, assistant, system, tool }
 
 enum ChatMessageArrival { history, live }
 
+enum AgentTurnOutcome { completed, interrupted, failed }
+
+class AgentTurnTiming {
+  const AgentTurnTiming({
+    required this.turnId,
+    required this.footerMessageId,
+    required this.elapsed,
+    required this.outcome,
+  });
+
+  final String turnId;
+  final String footerMessageId;
+  final Duration elapsed;
+  final AgentTurnOutcome outcome;
+
+  static AgentTurnTiming? fromRuntime(Object? value) {
+    if (value is! Map) return null;
+    final turnId = value['turn_id'];
+    final footerMessageId = value['footer_message_id'];
+    final milliseconds = value['elapsed_ms'];
+    final outcome = switch (value['outcome']) {
+      'completed' => AgentTurnOutcome.completed,
+      'interrupted' => AgentTurnOutcome.interrupted,
+      'failed' => AgentTurnOutcome.failed,
+      _ => null,
+    };
+    if (turnId is! String ||
+        footerMessageId is! String ||
+        milliseconds is! int ||
+        milliseconds < 0 ||
+        outcome == null) {
+      return null;
+    }
+    return AgentTurnTiming(
+      turnId: turnId,
+      footerMessageId: footerMessageId,
+      elapsed: Duration(milliseconds: milliseconds),
+      outcome: outcome,
+    );
+  }
+}
+
 class AgentChatMessage {
   AgentChatMessage({
     required this.role,
     required this.text,
     required this.createdAt,
+    this.turnId,
     this.arrival = ChatMessageArrival.live,
     String? identity,
   }) : identity = identity ?? 'local-message-${_nextChatMessageIdentity++}';
@@ -1054,6 +1114,7 @@ class AgentChatMessage {
   final ChatMessageRole role;
   final String text;
   final DateTime createdAt;
+  final String? turnId;
   // UI provenance, independent of the persisted identity/content used to dedupe.
   final ChatMessageArrival arrival;
 }
@@ -3090,21 +3151,26 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
             session.executionSettings.protocolValue,
           );
           session.executionSettings = existing.executionSettings;
-          if (_projects.any(
-                (project) =>
-                    project.id == session.projectId && project.isRemote,
-              ) &&
-              (session.updatedAt.isAfter(existing.updatedAt) ||
-                  session.isActive ||
-                  session.localId == _expandedAgentLocalId ||
-                  existing.historyError != null)) {
+          final remote = _projects.any(
+            (project) => project.id == session.projectId && project.isRemote,
+          );
+          if ((existing.messagesLoaded && existing.pendingTurnIds.isNotEmpty) ||
+              (remote &&
+                  (session.updatedAt.isAfter(existing.updatedAt) ||
+                      session.isActive ||
+                      session.localId == _expandedAgentLocalId ||
+                      existing.historyError != null))) {
             refreshLatestAgentIds.add(session.localId);
           }
           session.messages
             ..clear()
             ..addAll(existing.messages);
           session.approvals.addAll(existing.approvals);
-          session.streamingText = existing.streamingText;
+          if (session.isActive) {
+            session.streamingText = existing.streamingText;
+            session.streamingCreatedAt = existing.streamingCreatedAt;
+          }
+          session.turnTimings.addAll(existing.turnTimings);
           session.messagesLoaded = existing.messagesLoaded;
           session.messagesLoading = existing.messagesLoading;
           session.hasOlderMessages = existing.hasOlderMessages;
@@ -4521,7 +4587,15 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     if (eventBody['AgentStreamingText'] case final Map stream) {
       final session = _agentSessionByLocalId(stream['agent_id'] as String);
       if (session != null) {
-        setState(() => session.streamingText = stream['text'] as String);
+        setState(() {
+          final text = stream['text'] as String;
+          session.streamingCreatedAt = text.isEmpty
+              ? null
+              : DateTime.tryParse(stream['created_at']?.toString() ?? '') ??
+                    session.streamingCreatedAt ??
+                    DateTime.now();
+          session.streamingText = text;
+        });
       }
       return;
     }
@@ -4543,6 +4617,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         message.text,
         identity: message.identity,
         createdAt: message.createdAt,
+        turnId: message.turnId,
       );
       return;
     }
@@ -4829,7 +4904,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       canStop: agentJson['can_stop'] == true,
       createdAt: _dateTimeFromRuntime(agentJson['started_at']),
       updatedAt: _dateTimeFromRuntime(agentJson['updated_at']),
-    );
+    )..mergeTurnTimings([agentJson['last_turn_timing']]);
   }
 
   AttentionEvent? _attentionFromRuntime(Object? value) {
@@ -4886,12 +4961,13 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     final runtimeIdentity = messageJson['id']?.toString();
     return AgentChatMessage(
       identity:
-          identity ??
           runtimeIdentity ??
+          identity ??
           '$agentId:${createdAt.toUtc().microsecondsSinceEpoch}:${role.name}',
       role: role,
       text: text,
       createdAt: createdAt,
+      turnId: messageJson['turn_id']?.toString(),
       arrival: arrival,
     );
   }
@@ -4954,12 +5030,17 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     String text, {
     String? identity,
     DateTime? createdAt,
+    String? turnId,
   }) {
     if (!mounted) {
       return;
     }
     setState(() {
-      if (session.messages.isNotEmpty) {
+      if (turnId != null && identity != null) {
+        if (session.messages.any((message) => message.identity == identity)) {
+          return;
+        }
+      } else if (session.messages.isNotEmpty) {
         final lastMessage = session.messages.last;
         if (lastMessage.role == role && lastMessage.text == text) {
           return;
@@ -4971,6 +5052,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
           role: role,
           text: text,
           createdAt: createdAt ?? DateTime.now(),
+          turnId: turnId,
         ),
       );
       session.updatedAt = DateTime.now();
@@ -4980,11 +5062,19 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
 
   Future<void> _rejoinAgent(AgentSession session) async {
     var sequence = session.latestMessageSequence;
+    final pendingTurnIds = session.pendingTurnIds.toList(growable: false);
+    var pendingOffset = 0;
     while (mounted) {
+      final pendingBatch = pendingTurnIds
+          .skip(pendingOffset)
+          .take(200)
+          .toList();
+      pendingOffset += pendingBatch.length;
       final result = await _runtimeClient.request({
         'RejoinAgent': {
           'agent_id': session.localId,
           'after_sequence': sequence,
+          if (pendingBatch.isNotEmpty) 'pending_turn_ids': pendingBatch,
         },
       });
       final page = result['AgentRejoined'];
@@ -5005,14 +5095,19 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       final next = page['next_sequence'] as int? ?? sequence;
       setState(() {
         target.messages.addAll(uniqueRuntimeMessages(target.messages, items));
+        if (page['agent'] case final Map agent) {
+          target.mergeTurnTimings([agent['last_turn_timing']]);
+        }
+        target.mergeTurnTimings(page['turn_timings']);
         target.latestMessageSequence = next;
         target.messagesLoaded = true;
       });
       for (final request in page['permissions'] as List? ?? const []) {
         _enqueueRemotePermission(request);
       }
-      if (page['has_more'] != true) return;
-      if (next <= sequence) {
+      final hasMoreMessages = page['has_more'] == true;
+      if (!hasMoreMessages && pendingOffset == pendingTurnIds.length) return;
+      if (hasMoreMessages && next <= sequence) {
         throw const FormatException('Transcript cursor did not advance');
       }
       sequence = next;
@@ -5043,7 +5138,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       final remote = _projects.any(
         (project) => project.id == session.projectId && project.isRemote,
       );
-      if (refreshLatest && remote && session.messagesLoaded) {
+      if (refreshLatest &&
+          session.messagesLoaded &&
+          (remote || session.pendingTurnIds.isNotEmpty)) {
         await _rejoinAgent(session);
         if (mounted) {
           setState(
@@ -5084,6 +5181,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       if (target == null) return;
       setState(() {
         final additions = uniqueRuntimeMessages(target.messages, pageItems);
+        target.mergeTurnTimings(page['turn_timings']);
         if (refreshLatest && target.messagesLoaded) {
           target.messages.addAll(additions);
         } else {
@@ -8791,14 +8889,16 @@ class ExpandableAgentPanel extends StatelessWidget {
           conversationId: session.localId,
           executionSettings: session.executionSettings,
           approvals: session.approvals,
+          turnTimings: session.turnTimings,
           messages: [
             ...session.messages,
-            if (session.streamingText.isNotEmpty)
+            if (session.streamingText.isNotEmpty &&
+                session.streamingCreatedAt != null)
               AgentChatMessage(
                 identity: 'stream-${session.localId}',
                 role: ChatMessageRole.assistant,
                 text: session.streamingText,
-                createdAt: session.updatedAt,
+                createdAt: session.streamingCreatedAt!,
               ),
           ],
           viewport: chatViewport!,
@@ -8955,6 +9055,7 @@ class AgentChatPanel extends StatelessWidget {
   const AgentChatPanel({
     required this.conversationId,
     required this.messages,
+    this.turnTimings = const {},
     this.approvals = const [],
     required this.viewport,
     required this.enlarged,
@@ -8980,6 +9081,7 @@ class AgentChatPanel extends StatelessWidget {
 
   final String conversationId;
   final List<AgentChatMessage> messages;
+  final Map<String, AgentTurnTiming> turnTimings;
   final List<InlineApproval> approvals;
   final ConversationViewportController viewport;
   final bool enlarged;
@@ -9065,6 +9167,7 @@ class AgentChatPanel extends StatelessWidget {
             child: ConversationTranscript(
               key: ValueKey('conversation-$conversationId'),
               messages: messages,
+              turnTimings: turnTimings,
               approvals: approvals,
               isWorking: isWorking,
               viewport: viewport,
@@ -9088,6 +9191,7 @@ class AgentChatPanel extends StatelessWidget {
 class ConversationTranscript extends StatefulWidget {
   const ConversationTranscript({
     required this.messages,
+    this.turnTimings = const {},
     this.approvals = const [],
     required this.viewport,
     this.isWorking = false,
@@ -9101,6 +9205,7 @@ class ConversationTranscript extends StatefulWidget {
   });
 
   final List<AgentChatMessage> messages;
+  final Map<String, AgentTurnTiming> turnTimings;
   final List<InlineApproval> approvals;
   final ConversationViewportController viewport;
   final bool isWorking;
@@ -9362,7 +9467,10 @@ class _ConversationTranscriptState extends State<ConversationTranscript> {
                                 _anchorKey('tool-entry:$id'),
                             onBeforeResize: _captureAnchors,
                           )
-                        : AgentChatBubble(message: item.message!),
+                        : AgentChatBubble(
+                            message: item.message!,
+                            timing: widget.turnTimings[item.message!.turnId],
+                          ),
                   ),
                 );
               },
@@ -9744,9 +9852,10 @@ class _ToolActivityGroupState extends State<ToolActivityGroup> {
 }
 
 class AgentChatBubble extends StatelessWidget {
-  const AgentChatBubble({required this.message, super.key});
+  const AgentChatBubble({required this.message, this.timing, super.key});
 
   final AgentChatMessage message;
+  final AgentTurnTiming? timing;
 
   @override
   Widget build(BuildContext context) {
@@ -9789,91 +9898,145 @@ class AgentChatBubble extends StatelessWidget {
       ),
     };
 
+    final localTime = message.createdAt.toLocal();
+    final localizations = MaterialLocalizations.of(context);
+    final time = localizations.formatTimeOfDay(
+      TimeOfDay.fromDateTime(localTime),
+      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+    );
+    final showTime =
+        message.role == ChatMessageRole.user ||
+        message.role == ChatMessageRole.assistant;
+    final footer = timing?.footerMessageId == message.identity ? timing : null;
     return LayoutBuilder(
       builder: (context, constraints) {
         final availableWidth = constraints.maxWidth;
         final maxBubbleWidth = availableWidth < 520
             ? availableWidth * 0.86
             : (availableWidth * 0.68).clamp(340.0, 720.0);
+        final bubble = DecoratedBox(
+          decoration: BoxDecoration(
+            color: background,
+            borderRadius: BorderRadius.circular(context.ditch.radiusMedium),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Icon(icon, size: 16, color: foreground),
+                    Text(
+                      label,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: foreground,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (showTime)
+                      Tooltip(
+                        message:
+                            "${localizations.formatFullDate(localTime)} · $time",
+                        child: Text(
+                          time,
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(
+                                color: foreground.withValues(alpha: 0.75),
+                              ),
+                        ),
+                      ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Copy message',
+                      icon: const Icon(Icons.copy_outlined, size: 16),
+                      onPressed: () =>
+                          Clipboard.setData(ClipboardData(text: message.text)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (message.role == ChatMessageRole.assistant)
+                  AssistantMessageContent(
+                    text: message.text,
+                    projectPath: linkContext?.projectPath,
+                    isRemote: linkContext?.isRemote ?? false,
+                    remoteHost: linkContext?.remoteHost,
+                  )
+                else if (message.role == ChatMessageRole.tool)
+                  SelectionArea(
+                    child: Text(
+                      message.text,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: foreground,
+                        height: 1.4,
+                        fontFamily: 'SF Mono',
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  )
+                else
+                  SelectionArea(
+                    child: Text(
+                      message.text,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: foreground,
+                        height: 1.45,
+                        fontSize: 14,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
         return Align(
           alignment: alignment,
           child: ConstrainedBox(
             constraints: BoxConstraints(maxWidth: maxBubbleWidth),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: background,
-                borderRadius: BorderRadius.circular(context.ditch.radiusMedium),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(icon, size: 16, color: foreground),
-                        const SizedBox(width: 6),
-                        Text(
-                          label,
-                          style: Theme.of(context).textTheme.labelMedium
-                              ?.copyWith(
-                                color: foreground,
-                                fontWeight: FontWeight.w700,
-                              ),
-                        ),
-                        const SizedBox(width: 10),
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          tooltip: 'Copy message',
-                          icon: const Icon(Icons.copy_outlined, size: 16),
-                          onPressed: () => Clipboard.setData(
-                            ClipboardData(text: message.text),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    if (message.role == ChatMessageRole.assistant)
-                      AssistantMessageContent(
-                        text: message.text,
-                        projectPath: linkContext?.projectPath,
-                        isRemote: linkContext?.isRemote ?? false,
-                        remoteHost: linkContext?.remoteHost,
-                      )
-                    else if (message.role == ChatMessageRole.tool)
-                      SelectionArea(
-                        child: Text(
-                          message.text,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(
-                                color: foreground,
-                                height: 1.4,
-                                fontFamily: 'SF Mono',
-                                fontSize: 12.5,
-                              ),
-                        ),
-                      )
-                    else
-                      SelectionArea(
-                        child: Text(
-                          message.text,
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: foreground,
-                                height: 1.45,
-                                fontSize: 14,
-                              ),
-                        ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: message.role == ChatMessageRole.user
+                  ? CrossAxisAlignment.end
+                  : CrossAxisAlignment.start,
+              children: [
+                bubble,
+                if (footer != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                    child: Text(
+                      _turnTimingLabel(footer),
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: context.ditch.mutedText,
                       ),
-                  ],
-                ),
-              ),
+                    ),
+                  ),
+              ],
             ),
           ),
         );
       },
     );
+  }
+
+  String _turnTimingLabel(AgentTurnTiming timing) {
+    final elapsed = timing.elapsed;
+    final hours = elapsed.inHours;
+    final minutes = elapsed.inMinutes.remainder(60);
+    final seconds = elapsed.inSeconds.remainder(60);
+    final units = [
+      if (hours > 0) "${hours}h",
+      if (minutes > 0) "${minutes}m",
+      if (seconds > 0) "${seconds}s",
+    ];
+    final verb = switch (timing.outcome) {
+      AgentTurnOutcome.completed => "Completed in",
+      AgentTurnOutcome.interrupted => "Stopped after",
+      AgentTurnOutcome.failed => "Failed after",
+    };
+    return "$verb ${units.isEmpty ? "<1s" : units.join(" ")}";
   }
 }
 

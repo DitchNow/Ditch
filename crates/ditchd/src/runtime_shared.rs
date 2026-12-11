@@ -2,7 +2,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use ditch_core::{
     AgentApprovalPreset, AgentExecutionProfile, AgentId, AgentProvider, AgentResumeBlockReason,
-    AgentRun, AgentState, AppPaths, AttentionKind, CodexLaunchMode, Project,
+    AgentRun, AgentState, AgentTurnOutcome, AgentTurnTiming, AppPaths, AttentionKind,
+    CodexLaunchMode, Project,
     ProjectExecutionTarget, ProjectGitPolicy, ProjectId,
 };
 #[cfg(target_os = "macos")]
@@ -261,7 +262,7 @@ struct RuntimeState {
     agents: HashMap<AgentId, AgentRecord>,
     releases: HashMap<uuid::Uuid, ditch_core::ProjectRelease>,
     tasks: HashMap<TaskId, Task>,
-    app_server_streams: HashMap<AgentId, String>,
+    app_server_streams: HashMap<AgentId, (String, DateTime<Utc>)>,
     acceptance_controls:HashMap<TaskId,AcceptanceControl>,
     acceptance_waiters:HashMap<AgentId,mpsc::Sender<()>>,
     acceptance_owners:std::collections::HashSet<AgentId>,
@@ -337,6 +338,38 @@ struct ActiveAgentChild {
     process_group_id: i32,
     child: Arc<Mutex<Child>>,
     app_server: bool,
+    prompt_started: Option<PromptClock>,
+}
+
+#[derive(Clone, Copy)]
+struct PromptClock {
+    instant: Instant,
+    utc: DateTime<Utc>,
+}
+
+impl PromptClock {
+    fn now() -> Self {
+        Self { instant: Instant::now(), utc: Utc::now() }
+    }
+
+    fn timing(
+        self,
+        finished: Self,
+        turn_id: Uuid,
+        footer_message_id: Uuid,
+        outcome: AgentTurnOutcome,
+    ) -> AgentTurnTiming {
+        AgentTurnTiming {
+            turn_id,
+            footer_message_id,
+            started_at: self.utc,
+            finished_at: finished.utc,
+            elapsed_ms: u64::try_from(
+                finished.instant.saturating_duration_since(self.instant).as_millis(),
+            ).unwrap_or(u64::MAX),
+            outcome,
+        }
+    }
 }
 
 impl RuntimeState {
@@ -920,8 +953,10 @@ fn forward_remote_event_locked(state: &mut RuntimeState, alias: &str, event: Ser
                 state.broadcast(ServerEvent::BoardExecutionChanged(execution));
             }
         }
-        ServerEvent::AgentStreamingText {agent_id,text} => {
-            if state.remote_agent_hosts.get(&agent_id).is_some_and(|host|host==alias) { state.broadcast(ServerEvent::AgentStreamingText{agent_id,text}); }
+        event @ ServerEvent::AgentStreamingText { agent_id, .. } => {
+            if state.remote_agent_hosts.get(&agent_id).is_some_and(|host| host == alias) {
+                state.broadcast(event);
+            }
         }
         ServerEvent::SkillsChanged {project_id} => {
             if project_id.is_some_and(|id|state.projects.values().any(|p|p.id==id&&ssh_remote::remote_alias(p)==Some(alias))) {state.broadcast(ServerEvent::SkillsChanged{project_id});}
@@ -1698,6 +1733,7 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
         ClientRequest::RejoinAgent {
             agent_id,
             after_sequence,
+            pending_turn_ids,
         } => {
             if let Some((alias, connections)) = remote_agent_connection(&state, agent_id) {
                 return connections
@@ -1706,6 +1742,7 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                         ClientRequest::RejoinAgent {
                             agent_id,
                             after_sequence,
+                            pending_turn_ids,
                         },
                     )
                     .unwrap_or_else(|error| {
@@ -1722,6 +1759,14 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
             };
             let has_more = messages.len() > 200;
             messages.truncate(200);
+            let turn_timings = match guard.store.agent_turn_timings(
+                agent_id,
+                pending_turn_ids.into_iter().take(200)
+                    .chain(messages.iter().filter_map(|row| row.message.turn_id)),
+            ) {
+                Ok(timings) => timings,
+                Err(error) => return protocol_error("agent_store_failed", error.to_string()),
+            };
             ServerResponse::AgentRejoined {
                 epoch: guard.instance_id,
                 agent: record.run.clone(),
@@ -1730,6 +1775,7 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                     .map_or(after_sequence, |message| message.sequence),
                 messages,
                 has_more,
+                turn_timings,
                 permissions: guard
                     .pending_permissions
                     .values()
@@ -3981,6 +4027,7 @@ fn persist_launch_failure(
     project: Project,
     mut run: AgentRun,
     user_message: AgentChatMessage,
+    prompt_started: PromptClock,
     error: String,
 ) -> ServerResponse {
     run.state = AgentState::Failed;
@@ -3988,12 +4035,19 @@ fn persist_launch_failure(
     run.last_visible_action = Some("Codex could not be started".to_owned());
     run.state_evidence = error.clone();
     run.finished_at = Some(run.updated_at);
+    if let Some(turn_id) = user_message.turn_id {
+        run.last_turn_timing = Some(prompt_started.timing(
+            PromptClock::now(), turn_id, turn_id, AgentTurnOutcome::Failed,
+        ));
+    }
     run.resume_block_reason = run
         .native_session_id
         .is_none()
         .then_some(AgentResumeBlockReason::NoCodexThread);
     let system_message = AgentChatMessage {
         agent_id: run.id,
+        id: None,
+        turn_id: user_message.turn_id,
         role: AgentChatRole::System,
         text: error.clone(),
         created_at: Utc::now(),
@@ -4328,13 +4382,15 @@ fn wait_for_run_finalization(
 }
 
 fn finalize_stopped_run(state: &Arc<Mutex<RuntimeState>>, agent_id: AgentId, run_id: uuid::Uuid) {
+    let finished = PromptClock::now();
     let mut state = state
         .lock()
         .expect("runtime state lock should not be poisoned");
     if !is_current_run(&state, agent_id, run_id) {
         return;
     }
-    state.children.remove(&agent_id);
+    let started = state.children.remove(&agent_id).and_then(|child| child.prompt_started);
+    clear_app_server_stream(&mut state, agent_id);
     state.app_server_turns.remove(&agent_id);
     clear_agent_permissions(&mut state, agent_id);
     let Some(record) = state.agents.get_mut(&agent_id) else {
@@ -4350,8 +4406,8 @@ fn finalize_stopped_run(state: &Arc<Mutex<RuntimeState>>, agent_id: AgentId, run
         .native_session_id
         .is_none()
         .then_some(AgentResumeBlockReason::NoCodexThread);
-    let run = record.run.clone();
-    state.persist_agent(agent_id);
+    persist_prompt_completion(&mut state, agent_id, Some(run_id), started, finished);
+    let run = state.agents[&agent_id].run.clone();
     state.broadcast(ServerEvent::AgentChanged(run));
 }
 
@@ -5034,15 +5090,28 @@ fn append_message(
     text: String,
     run_id: Option<uuid::Uuid>,
 ) {
+    append_message_at(state, agent_id, role, text, run_id, Utc::now());
+}
+
+fn append_message_at(
+    state: &Arc<Mutex<RuntimeState>>,
+    agent_id: AgentId,
+    role: AgentChatRole,
+    text: String,
+    run_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+) {
     if text.trim().is_empty() {
         return;
     }
 
     let message = AgentChatMessage {
         agent_id,
+        id: (role == AgentChatRole::Assistant && run_id.is_some()).then(Uuid::new_v4),
+        turn_id: run_id,
         role,
         text,
-        created_at: Utc::now(),
+        created_at,
     };
 
     let mut state = state
@@ -5061,12 +5130,61 @@ fn append_message(
     state.broadcast(ServerEvent::AgentMessageAppended(message));
 }
 
+fn persist_prompt_completion(
+    state: &mut RuntimeState,
+    agent_id: AgentId,
+    run_id: Option<Uuid>,
+    started: Option<PromptClock>,
+    finished: PromptClock,
+) {
+    let (Some(run_id), Some(started)) = (run_id, started) else {
+        state.persist_agent(agent_id);
+        return;
+    };
+    let Some(record) = state.agents.get_mut(&agent_id) else {
+        return;
+    };
+    let outcome = match record.run.state {
+        AgentState::Completed => AgentTurnOutcome::Completed,
+        AgentState::Interrupted => AgentTurnOutcome::Interrupted,
+        AgentState::Failed => AgentTurnOutcome::Failed,
+        _ => {
+            state.persist_agent(agent_id);
+            return;
+        }
+    };
+    let footer_message_id = record.messages.iter().rev()
+        .take_while(|message| message.role != AgentChatRole::User)
+        .find(|message| {
+            message.turn_id == Some(run_id) && message.role == AgentChatRole::Assistant
+        })
+        .and_then(|message| message.id)
+        .unwrap_or(run_id);
+    let timing = started.timing(finished, run_id, footer_message_id, outcome);
+    let mut run = record.run.clone();
+    run.last_turn_timing = Some(timing.clone());
+    let home = state
+        .codex_home
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    match state.store.persist_completed_turn(
+        &run, record.terminal_failure.as_deref(), home.as_deref(), &timing,
+    ) {
+        Ok(()) => record.run = run,
+        Err(error) => {
+            eprintln!("{RUNTIME_IDENTITY} failed to persist turn timing: {error}");
+            state.persist_agent(agent_id);
+        }
+    }
+}
+
 fn finish_agent(
     state: &Arc<Mutex<RuntimeState>>,
     agent_id: AgentId,
     run_id: Option<uuid::Uuid>,
     code: Option<i32>,
 ) {
+    let finished = PromptClock::now();
     let mut state = state
         .lock()
         .expect("runtime state lock should not be poisoned");
@@ -5080,12 +5198,13 @@ fn finish_agent(
         .children
         .get(&agent_id)
         .is_some_and(|active| active.app_server);
-    state.children.remove(&agent_id);
+    let started = state.children.remove(&agent_id).and_then(|child| child.prompt_started);
     if app_server {
+        clear_app_server_stream(&mut state, agent_id);
         state.app_server_turns.remove(&agent_id);
         clear_agent_permissions(&mut state, agent_id);
     }
-    let (run, attention) = {
+    let attention = {
         let has_blocked_attention = state.attention.iter().any(|attention| {
             attention.agent_id == Some(agent_id)
                 && attention.kind == AttentionKind::Blocked
@@ -5187,9 +5306,10 @@ fn finish_agent(
             }),
             _ => None,
         };
-        (record.run.clone(), attention)
+        attention
     };
-    state.persist_agent(agent_id);
+    persist_prompt_completion(&mut state, agent_id, run_id, started, finished);
+    let run = state.agents[&agent_id].run.clone();
     state.broadcast(ServerEvent::AgentChanged(run));
     if let Some(wake)=state.acceptance_waiters.get(&agent_id) {let _=wake.send(());}
     if let Some(attention) = attention.filter(|_|!acceptance_owned) {
@@ -6370,6 +6490,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6391,6 +6512,7 @@ esac
                 process_group_id,
                 child: Arc::clone(&child),
                 app_server: false,
+                prompt_started: None,
             },
         );
         let state = Arc::new(Mutex::new(runtime));
@@ -6454,6 +6576,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6478,6 +6601,7 @@ esac
                 process_group_id,
                 child: Arc::clone(&child),
                 app_server: false,
+                prompt_started: None,
             },
         );
         let state = Arc::new(Mutex::new(runtime));
@@ -6560,12 +6684,15 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
                 project_root: project.root,
                 messages: vec![AgentChatMessage {
                     agent_id,
+                    id: None,
+                    turn_id: None,
                     role: AgentChatRole::System,
                     text: "fixture failure".to_owned(),
                     created_at: now,
@@ -6644,6 +6771,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6707,6 +6835,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6785,6 +6914,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6850,6 +6980,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },

@@ -98,6 +98,7 @@ fn start_remote_app_server_session_linked(
             return protocol_error("inference_endpoint_mismatch", message);
         }
     }
+    let prompt_started = PromptClock::now();
     let inference_provider = match resolve_ollama_profile(&state, &execution_profile) {
         Ok(p) => p,
         Err(message) => return protocol_error("inference_endpoint_unavailable", message),
@@ -163,6 +164,7 @@ fn start_remote_app_server_session_linked(
         started_at: now,
         updated_at: now,
         finished_at: None,
+        last_turn_timing: None,
         exit_code: None,
         resume_block_reason: None,
     };
@@ -172,6 +174,7 @@ fn start_remote_app_server_session_linked(
         run.provisional_title = previous.run.provisional_title.clone();
         run.naming_failed = previous.run.naming_failed;
         run.user_title = previous.run.user_title.clone();
+        run.last_turn_timing = previous.run.last_turn_timing.clone();
     }
     run.coordinator_group = state.lock().unwrap().agent_coordinator_group(run.id);
     let writer = match WriterGuard::acquire(&state, run.id, &project, &execution_profile) {
@@ -182,11 +185,14 @@ fn start_remote_app_server_session_linked(
         return protocol_error("skill_unavailable", error);
     }
     let extra_roots = selected_skill_roots(&execution_profile.skills);
+    let run_id = Uuid::new_v4();
     let user_message = AgentChatMessage {
         agent_id: run.id,
+        id: Some(run_id),
+        turn_id: Some(run_id),
         role: AgentChatRole::User,
         text: prompt.clone(),
-        created_at: Utc::now(),
+        created_at: prompt_started.utc,
     };
     let Some(binary) = active_codex_binary(&state) else {
         return persist_launch_failure(
@@ -194,6 +200,7 @@ fn start_remote_app_server_session_linked(
             project,
             run,
             user_message,
+            prompt_started,
             "No working Codex CLI installation was found for this project.".to_owned(),
         );
     };
@@ -206,11 +213,10 @@ fn start_remote_app_server_session_linked(
     let (event_tx, event_rx) = mpsc::channel();
     let restricted = edition::restricted_agent(&state.lock().unwrap(), run.id);
     let protected_roots = {let s=state.lock().unwrap();let mut roots=vec![s.paths.data_dir.clone()];if let Some(home)=s.codex_home.clone().or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".codex"))){roots.push(home);}roots};
-    let run_id = uuid::Uuid::new_v4();
     let desktop_setup = match tool_integrations::prepare(&state, run.id, run_id, &execution_profile, turn_options,
         if binding.is_some() || restricted { ditch_core::tool_integrations::InvocationPurpose::Worker } else { ditch_core::tool_integrations::InvocationPurpose::User }) {
         Ok(setup) => setup,
-        Err(reason) => return persist_launch_failure(&state, project, run, user_message,
+        Err(reason) => return persist_launch_failure(&state, project, run, user_message, prompt_started,
             format!("Ditch desktop setup failed: {reason}. No model turn was started.")),
     };
     let desktop = desktop_setup.lease();
@@ -242,6 +248,7 @@ fn start_remote_app_server_session_linked(
                 project,
                 run,
                 user_message,
+                prompt_started,
                 format!("Failed to start Codex App Server: {error}"),
             );
         }
@@ -295,6 +302,7 @@ fn start_remote_app_server_session_linked(
                 process_group_id,
                 child: Arc::clone(&spawned.child),
                 app_server: true,
+                prompt_started: Some(prompt_started),
             },
         );
         state.app_server_turns.insert(run.id, spawned.control);
@@ -417,6 +425,7 @@ fn prompt_app_server_agent_with_options(
         state: state.clone(),
         agent_id,
     };
+    let prompt_started = PromptClock::now();
     let inference_provider = match resolve_ollama_profile(&state, &execution_profile) {
         Ok(p) => p,
         Err(message) => return protocol_error("inference_endpoint_unavailable", message),
@@ -496,9 +505,11 @@ fn prompt_app_server_agent_with_options(
     };
     let user_message = AgentChatMessage {
         agent_id,
+        id: Some(run_id),
+        turn_id: Some(run_id),
         role: AgentChatRole::User,
         text: prompt.clone(),
-        created_at: Utc::now(),
+        created_at: prompt_started.utc,
     };
     let process_group_id = spawned
         .child
@@ -534,6 +545,7 @@ fn prompt_app_server_agent_with_options(
                 process_group_id,
                 child: Arc::clone(&spawned.child),
                 app_server: true,
+                prompt_started: Some(prompt_started),
             },
         );
         state.app_server_turns.insert(agent_id, spawned.control);
@@ -621,6 +633,16 @@ fn attach_remote_app_server_turn(
         }
         tool_integrations::revoke_run(agent_id, run_id);
     });
+}
+
+fn clear_app_server_stream(state: &mut RuntimeState, agent_id: AgentId) -> Option<DateTime<Utc>> {
+    let (_, created_at) = state.app_server_streams.remove(&agent_id)?;
+    state.broadcast(ServerEvent::AgentStreamingText {
+        agent_id,
+        text: String::new(),
+        created_at: None,
+    });
+    Some(created_at)
 }
 
 fn handle_remote_app_server_event(
@@ -713,16 +735,21 @@ fn handle_remote_app_server_event(
             }
         }
         codex_app_server::Event::AssistantDelta(text) => {
+            if text.is_empty() {
+                return false;
+            }
             let mut locked = state.lock().unwrap();
             if !is_current_run(&locked, agent_id, run_id) {
                 return true;
             }
-            let stream = locked.app_server_streams.entry(agent_id).or_default();
+            let (stream, created_at) = locked.app_server_streams.entry(agent_id)
+                .or_insert_with(|| (String::new(), Utc::now()));
             if stream.len() < 65536 {
                 stream.extend(text.chars().take(65536 - stream.len()));
             }
             let text = stream.clone();
-            locked.broadcast(ServerEvent::AgentStreamingText { agent_id, text });
+            let created_at = Some(*created_at);
+            locked.broadcast(ServerEvent::AgentStreamingText { agent_id, text, created_at });
         }
         codex_app_server::Event::ThreadReady(thread_id) => {
             let mut state = state
@@ -749,23 +776,20 @@ fn handle_remote_app_server_event(
             update_agent_action(state, agent_id, &action, Some(run_id));
         }
         codex_app_server::Event::AssistantMessage(text) => {
-            {
+            let created_at = {
                 let mut locked = state.lock().unwrap();
                 if !is_current_run(&locked, agent_id, run_id) {
                     return true;
                 }
-                locked.app_server_streams.remove(&agent_id);
-                locked.broadcast(ServerEvent::AgentStreamingText {
-                    agent_id,
-                    text: String::new(),
-                });
-            }
-            append_message(
+                clear_app_server_stream(&mut locked, agent_id).unwrap_or_else(Utc::now)
+            };
+            append_message_at(
                 state,
                 agent_id,
                 AgentChatRole::Assistant,
                 text,
                 Some(run_id),
+                created_at,
             );
         }
         codex_app_server::Event::ToolMessage(text) => {
@@ -812,6 +836,7 @@ fn handle_remote_app_server_event(
             state.broadcast(ServerEvent::PermissionRequested(request));
         }
         codex_app_server::Event::TurnCompleted { status, error } => {
+            let finished = PromptClock::now();
             tool_integrations::revoke_run(agent_id, run_id);
             if let Some(error) = error {
                 record_terminal_failure(state, agent_id, error, Some(run_id));
@@ -832,11 +857,7 @@ fn handle_remote_app_server_event(
                     }
                 });
             }
-            state.app_server_streams.remove(&agent_id);
-            state.broadcast(ServerEvent::AgentStreamingText {
-                agent_id,
-                text: String::new(),
-            });
+            clear_app_server_stream(&mut state, agent_id);
             state.app_server_turns.remove(&agent_id);
             clear_agent_permissions(&mut state, agent_id);
             let Some(record) = state.agents.get_mut(&agent_id) else {
@@ -871,8 +892,10 @@ fn handle_remote_app_server_event(
                 }
                 .to_owned(),
             );
-            let run = record.run.clone();
-            state.persist_agent(agent_id);
+            let started = state.children.get_mut(&agent_id)
+                .and_then(|child| child.prompt_started.take());
+            persist_prompt_completion(&mut state, agent_id, Some(run_id), started, finished);
+            let run = state.agents[&agent_id].run.clone();
             state.broadcast(ServerEvent::AgentChanged(run));
             return true;
         }
@@ -880,6 +903,7 @@ fn handle_remote_app_server_event(
             log_codex_diagnostic(state, agent_id, "app-server", &message);
         }
         codex_app_server::Event::Failed(message) => {
+            let finished = PromptClock::now();
             record_terminal_failure(state, agent_id, message, Some(run_id));
             let mut state = state
                 .lock()
@@ -887,13 +911,16 @@ fn handle_remote_app_server_event(
             if !is_current_run(&state, agent_id, run_id) {
                 return true;
             }
-            state.app_server_streams.remove(&agent_id);
-            state.broadcast(ServerEvent::AgentStreamingText {
-                agent_id,
-                text: String::new(),
-            });
+            clear_app_server_stream(&mut state, agent_id);
             state.app_server_turns.remove(&agent_id);
             clear_agent_permissions(&mut state, agent_id);
+            if state.agents.get(&agent_id).is_some_and(|record| record.run.state == AgentState::Failed) {
+                let started = state.children.get_mut(&agent_id)
+                    .and_then(|child| child.prompt_started.take());
+                persist_prompt_completion(&mut state, agent_id, Some(run_id), started, finished);
+                let run = state.agents[&agent_id].run.clone();
+                state.broadcast(ServerEvent::AgentChanged(run));
+            }
             return true;
         }
     }

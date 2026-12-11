@@ -17,6 +17,7 @@ fn session_title_live_updates_preserve_manual_rename_and_ignore_stale_or_duplica
             process_group_id: child.id() as i32,
             child: Arc::new(Mutex::new(child)),
             app_server: true,
+            prompt_started: None,
         },
     );
     let (tx, rx) = mpsc::sync_channel(2048);
@@ -172,11 +173,14 @@ pub(super) fn recovery_agent(runtime: &mut RuntimeState) -> AgentId {
         started_at: now,
         updated_at: now,
         finished_at: None,
+        last_turn_timing: None,
         exit_code: None,
         resume_block_reason: None,
     };
     let message = AgentChatMessage {
         agent_id: run.id,
+        id: None,
+        turn_id: None,
         role: AgentChatRole::User,
         text: "original prompt".into(),
         created_at: now,
@@ -205,6 +209,8 @@ fn rejoin_backfills_all_pages_without_launching_or_reprompting() {
     for index in 0..405 {
         runtime.persist_message(&AgentChatMessage {
             agent_id: id,
+            id: None,
+            turn_id: None,
             role: AgentChatRole::Assistant,
             text: format!("message {index}"),
             created_at: Utc::now(),
@@ -224,6 +230,7 @@ fn rejoin_backfills_all_pages_without_launching_or_reprompting() {
             ClientRequest::RejoinAgent {
                 agent_id: id,
                 after_sequence: cursor,
+                pending_turn_ids: vec![],
             },
             state.clone(),
         )
@@ -368,10 +375,15 @@ fn app_server_drains_final_output_before_processing_child_exit() {
             process_group_id: child.lock().unwrap().id() as i32,
             child: child.clone(),
             app_server: true,
+            prompt_started: None,
         },
     );
+    let (events_tx, events_rx) = mpsc::sync_channel(32);
+    runtime.subscribers.push(events_tx);
     let state = Arc::new(Mutex::new(runtime));
     let (tx, rx) = mpsc::channel();
+    tx.send(codex_app_server::Event::AssistantDelta("final ".into())).unwrap();
+    tx.send(codex_app_server::Event::AssistantDelta("answer".into())).unwrap();
     tx.send(codex_app_server::Event::AssistantMessage(
         "final answer".into(),
     ))
@@ -391,12 +403,13 @@ fn app_server_drains_final_output_before_processing_child_exit() {
     let guard = state.lock().unwrap();
     assert!(!guard.children.contains_key(&id));
     assert_eq!(guard.agents[&id].run.state, AgentState::Completed);
-    assert!(
-        guard.agents[&id]
-            .messages
-            .iter()
-            .any(|message| message.text == "final answer")
-    );
+    let answer = guard.agents[&id].messages.last().unwrap();
+    assert_eq!(answer.text, "final answer");
+    let streamed_at: Vec<Value> = events_rx.try_iter().filter_map(|line| {
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        frame.pointer("/body/event/AgentStreamingText/created_at").cloned()
+    }).collect();
+    assert_eq!(streamed_at, vec![serde_json::json!(answer.created_at); 2]);
 }
 
 #[test]
@@ -540,9 +553,12 @@ if prompt=='cancel':
     answer=read(); assert answer['result']['decision']=='cancel'
     interrupt=read(); assert interrupt['method']=='turn/interrupt'
     send({'id':interrupt['id'],'result':{}})
-send({'method':'item/agentMessage/delta','params':{'delta':'Progress'}})
-send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'message','text':'Fixture done'}}})
-send({'method':'turn/completed','params':{'turn':{'status':'interrupted' if prompt in ['stop','cancel'] else 'completed'}}})
+if prompt!='fail':
+    send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'progress','text':'Intermediate update'}}})
+    send({'method':'item/agentMessage/delta','params':{'delta':'Progress'}})
+    send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'message','text':'Fixture done'}}})
+status='failed' if prompt=='fail' else 'interrupted' if prompt in ['stop','cancel'] else 'completed'
+send({'method':'turn/completed','params':{'turn':{'status':status}}})
 time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
 "#).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -604,6 +620,7 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
             ClientRequest::RejoinAgent {
                 agent_id: id,
                 after_sequence: 0,
+                pending_turn_ids: vec![],
             },
             state.clone(),
         ) else {
@@ -654,19 +671,28 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
         );
         // Simulate a persisted conversation from before App Server. The next
         // prompt must preserve its thread, identity, title, and transcript.
-        let history_len = {
+        let (history_len, first_timing) = {
             let mut guard = state.lock().unwrap();
             let record = guard.agents.get_mut(&id).unwrap();
+            let timing = record.run.last_turn_timing.clone().unwrap();
+            assert_eq!(timing.outcome, AgentTurnOutcome::Completed);
+            assert!(timing.elapsed_ms >= 200, "duration includes approval waits");
+            let reply = record.messages.last().unwrap();
+            assert_eq!(reply.text, "Fixture done");
+            assert_eq!(reply.id, Some(timing.footer_message_id));
+            assert_eq!(record.messages[0].created_at, timing.started_at);
             record.run.execution_profile.transport = ditch_core::AgentTransport::Legacy;
             record.run.user_title = Some("Saved conversation".into());
             let len = record.messages.len();
             guard.persist_agent(id);
-            len
+            (len, timing)
         };
+        let mut previous_turn = first_timing.turn_id;
         for (prompt, approval, model) in [
             ("automatic", AgentApprovalPreset::ApproveForMe, "model-b"),
             ("stop", AgentApprovalPreset::Ask, "model-b"),
             ("cancel", AgentApprovalPreset::FullAccess, "model-a"),
+            ("fail", AgentApprovalPreset::FullAccess, "model-a"),
         ] {
             assert_eq!(
                 handle_request(
@@ -727,15 +753,42 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
                 guard.agents[&id].run.execution_profile.model.as_deref(),
                 Some(model)
             );
-            assert_eq!(
-                guard.agents[&id].run.state,
-                if prompt == "automatic" {
-                    AgentState::Completed
-                } else {
-                    AgentState::Interrupted
-                }
-            );
+            let (expected_state, outcome) = match prompt {
+                "automatic" => (AgentState::Completed, AgentTurnOutcome::Completed),
+                "fail" => (AgentState::Failed, AgentTurnOutcome::Failed),
+                _ => (AgentState::Interrupted, AgentTurnOutcome::Interrupted),
+            };
+            let record = &guard.agents[&id];
+            assert_eq!(record.run.state, expected_state);
+            let timing = record.run.last_turn_timing.as_ref().unwrap();
+            assert_eq!(timing.outcome, outcome);
+            assert_ne!(timing.turn_id, previous_turn);
+            previous_turn = timing.turn_id;
+            let footer = record.messages.iter().find(|message| {
+                message.id == Some(timing.footer_message_id)
+            }).unwrap();
+            assert_eq!(footer.turn_id, Some(timing.turn_id));
+            assert_eq!(footer.text, if prompt == "fail" { "fail" } else { "Fixture done" });
         }
+        // A reconnect beyond the reply's sequence still recovers its timing,
+        // even after later turns have replaced AgentRun's latest summary.
+        let ServerResponse::AgentRejoined { messages, turn_timings, .. } = handle_request(
+            ClientRequest::RejoinAgent {
+                agent_id: id,
+                after_sequence: 1000,
+                pending_turn_ids: vec![first_timing.turn_id],
+            },
+            state.clone(),
+        ) else {
+            panic!("rejoin failed");
+        };
+        assert!(messages.is_empty());
+        assert_eq!(turn_timings, vec![first_timing.clone()]);
+        let paths = state.lock().unwrap().paths.clone();
+        let history = DitchStore::open(&paths).unwrap()
+            .list_agent_messages(id, None, 100).unwrap();
+        assert_eq!(history.turn_timings.len(), 5);
+        assert_eq!(history.turn_timings[0], first_timing);
         let requests: Vec<Value> = fs::read_to_string(root.join("requests.jsonl"))
             .unwrap()
             .lines()
@@ -745,6 +798,7 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
             ("on-request", "model-a", "workspaceWrite"),
             ("never", "model-b", "workspaceWrite"),
             ("on-request", "model-b", "workspaceWrite"),
+            ("never", "model-a", "dangerFullAccess"),
             ("never", "model-a", "dangerFullAccess"),
         ]
         .into_iter()
