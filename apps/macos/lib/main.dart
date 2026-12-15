@@ -1,5 +1,9 @@
+import 'hosted_projects.dart';
+export 'hosted_projects.dart';
 import 'github_inbox.dart';
 import 'data/project_clone_models.dart';
+import 'data/project_setup_client.dart';
+export 'data/project_setup_client.dart';
 import 'widgets/clone_project_dialog.dart';
 import 'widgets/github_mark.dart';
 import 'widgets/assistant_message_content.dart';
@@ -35,6 +39,7 @@ import 'release_ui_visibility.dart';
 import 'application/skills_controller.dart';
 import 'data/commercial_models.dart';
 import 'data/runtime_models.dart';
+import 'data/attention_event.dart';
 import 'data/runtime_transport.dart';
 import 'design_system/ditch_theme.dart';
 import 'widgets/inline_approval.dart';
@@ -44,6 +49,7 @@ import 'data/agent_interaction_models.dart';
 
 export 'data/runtime_transport.dart'
     show DitchRuntimeException, parseRuntimeResponseLine;
+export 'data/attention_event.dart';
 export 'data/commercial_models.dart';
 export 'data/project_models.dart';
 export 'widgets/project_sidebar.dart';
@@ -252,6 +258,10 @@ class EditionWorkspace {
 
 abstract interface class EditionWorkspaceProvider {
   List<EditionWorkspace> workspaces();
+}
+
+abstract interface class EditionHostedProjectsProvider {
+  HostedProjectsController hostedProjects(DitchRuntimeClient client);
 }
 
 abstract interface class EditionBoardProvider {
@@ -608,9 +618,11 @@ class NotificationReadiness {
 }
 
 class AgentExecutionSettings extends ChangeNotifier {
-  AgentExecutionSettings({Map? profile}) {
+  bool _disposed = false;
+  AgentExecutionSettings({Map? profile, this.allowsFullAccess = true}) {
     syncProfile(profile);
   }
+  final bool allowsFullAccess;
   bool edited = false;
   bool loadingModels = false;
   String? modelError;
@@ -641,7 +653,8 @@ class AgentExecutionSettings extends ChangeNotifier {
         .toList();
     approval = switch (profile['approval']) {
       'Ask' => AgentApprovalPreset.ask,
-      'FullAccess' => AgentApprovalPreset.fullAccess,
+      'FullAccess' when allowsFullAccess => AgentApprovalPreset.fullAccess,
+      'FullAccess' => AgentApprovalPreset.ask,
       _ => AgentApprovalPreset.approveForMe,
     };
   }
@@ -649,18 +662,29 @@ class AgentExecutionSettings extends ChangeNotifier {
   Future<void> loadModels(
     Future<List<AgentModelOption>> Function() load,
   ) async {
-    if (loadingModels) return;
+    if (_disposed || loadingModels) return;
     loadingModels = true;
     modelError = null;
     notifyListeners();
     try {
-      setModels(await load());
-    } on Object {
-      modelError = 'Models unavailable. Retry';
+      final result = await load();
+      if (!_disposed) setModels(result);
+    } on Object catch (error) {
+      if (!_disposed) {
+        modelError = error is DitchRuntimeException
+            ? error.message
+            : 'Models unavailable. Retry';
+      }
     } finally {
       loadingModels = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 
   String? model;
@@ -682,6 +706,7 @@ class AgentExecutionSettings extends ChangeNotifier {
   };
 
   void setApproval(AgentApprovalPreset value) {
+    if (value == AgentApprovalPreset.fullAccess && !allowsFullAccess) return;
     edited = true;
     approval = value;
     notifyListeners();
@@ -806,6 +831,7 @@ class AgentSession {
     this.messagesLoaded = true,
     this.messagesLoading = false,
     this.hasOlderMessages = false,
+    this.allowPrompts = true,
     this.nextBeforeSequence,
     this.historyError,
     this.attachedSkills = const [],
@@ -840,6 +866,7 @@ class AgentSession {
   bool messagesLoaded;
   bool messagesLoading;
   bool hasOlderMessages;
+  bool allowPrompts;
   int? nextBeforeSequence;
   int latestMessageSequence = 0;
   String? historyError;
@@ -864,8 +891,10 @@ class AgentSession {
 
   String get displayName => sessionDisplayName(
     userTitle,
-    codexTitle,
-    namingFailed: namingFailed,
+    status == AgentStatus.failed && codexTitle == sessionTitlePending
+        ? null
+        : codexTitle,
+    namingFailed: namingFailed || status == AgentStatus.failed,
     provisionalTitle: provisionalTitle,
   );
 
@@ -933,9 +962,23 @@ List<AgentChatMessage> uniqueRuntimeMessages(
 String agentMessageContentKey(AgentChatMessage message) =>
     '${message.role.name}\u0000${message.createdAt.toUtc().microsecondsSinceEpoch}\u0000${message.text}';
 
-enum AttentionKind { approvalRequired, blocked, completed, failed, needsInput }
-
-enum AttentionAction { installProductUpdate }
+/// The provider sometimes returns its full HTTP error JSON as a system message.
+String? codexModelUnavailableMessage(String text) {
+  try {
+    final value = jsonDecode(text);
+    if (value is! Map || value['error'] is! Map) return null;
+    final error = value['error'] as Map;
+    if (error['code'] != 'model_not_found' &&
+        error['subreason'] != 'model_not_in_accessible_catalog')
+      return null;
+    final message = error['message']?.toString() ?? '';
+    final model = RegExp(r"'([^']{1,100})'").firstMatch(message)?.group(1);
+    final selection = model == null ? 'The selected model' : model;
+    return '$selection is unavailable for this Mac’s Codex account. Choose another model to continue.';
+  } on FormatException {
+    return null;
+  }
+}
 
 class AgentNotificationTarget {
   const AgentNotificationTarget({
@@ -964,38 +1007,6 @@ class AgentNotificationTarget {
       attentionId: arguments['attentionId']?.toString(),
     );
   }
-}
-
-class AttentionEvent {
-  const AttentionEvent({
-    required this.id,
-    required this.kind,
-    required this.icon,
-    required this.title,
-    required this.body,
-    required this.createdAt,
-    this.sessionLocalId,
-    this.projectId,
-    this.projectName,
-    this.agentName,
-    this.action,
-    this.isRead = false,
-  });
-
-  final String id;
-  final AttentionKind kind;
-  final IconData icon;
-  final String title;
-  final String body;
-  final DateTime createdAt;
-  final String? sessionLocalId;
-  final String? projectId;
-  final String? projectName;
-  final String? agentName;
-  final AttentionAction? action;
-  final bool isRead;
-
-  bool get canOpen => sessionLocalId != null || action != null;
 }
 
 enum AgentStatus {
@@ -1242,6 +1253,7 @@ List<AttentionEvent> attentionForProject(
 class DitchRuntimeClient
     implements
         ProjectCloneClient,
+        RemoteProjectSetupClient,
         ProjectTerminalClient,
         AgentInteractionClient {
   DitchRuntimeClient({
@@ -1253,6 +1265,7 @@ class DitchRuntimeClient
        );
 
   final RuntimeTransport _transport;
+  final commercialActivationChanges = ValueNotifier<int>(0);
   bool? _supportsTerminalIo;
 
   String get socketPath => _transport.socketPath;
@@ -1892,6 +1905,7 @@ class DitchRuntimeClient
     final response = await request({
       'RedeemCommercialLicense': {'license_key': licenseKey},
     });
+    commercialActivationChanges.value++;
     return (response['CommercialEntitlement'] as Map).cast<String, dynamic>();
   }
 
@@ -1903,6 +1917,7 @@ class DitchRuntimeClient
 
   Future<Map<String, dynamic>> activateCommercialDevice() async {
     final response = await request('ActivateCommercialDevice');
+    commercialActivationChanges.value++;
     return (response['CommercialEntitlement'] as Map).cast<String, dynamic>();
   }
 
@@ -2033,6 +2048,16 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       widget.runtimeClient ??
       DitchRuntimeClient(deploymentEnvironment: widget.deploymentEnvironment);
   late final _tasks = TaskBoardController(request: _runtimeClient.request);
+  late final HostedProjectsController? _hostedProjects =
+      widget.editionSurface is EditionHostedProjectsProvider
+      ? (widget.editionSurface as EditionHostedProjectsProvider).hostedProjects(
+          _runtimeClient,
+        )
+      : null;
+  void _hostedChanged() {
+    if (mounted) setState(() {});
+  }
+
   EditionWorkspace? _editionWorkspace;
   bool _showBoard = false;
   bool _showSkills = false;
@@ -2053,6 +2078,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _openTaskAgent(String id) {
+    _hostedProjects?.selectLocal();
     final session = _agentSessionByLocalId(id);
     if (session == null) {
       unawaited(_tasks.refresh());
@@ -2244,6 +2270,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   Future<void> _selectProject(DitchProject project) async {
+    _hostedProjects?.selectLocal();
     final key = _projectKey(project);
     final currentProjectId = _selectedProjectOrNull?.id;
     final currentFiles = currentProjectId == null
@@ -2714,6 +2741,12 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         if (_isCurrentRuntimeAttempt(attempt)) _runtimeConnectionRetries = 0;
       });
       _presentation.connected();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_isCurrentRuntimeAttempt(attempt)) {
+          final hosted = _hostedProjects;
+          if (hosted != null) unawaited(hosted.prepare());
+        }
+      });
       final updateRuntime = previousRuntime ?? _productUpdates.context?.runtime;
       if (updateRuntime != null &&
           (updateRuntime.instanceId != confirmed.instanceId ||
@@ -2743,6 +2776,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     if (!_isCurrentRuntimeAttempt(attempt)) return;
     // Error/done callbacks and late status replies belong to one attempt.
     final failedAttempt = ++_runtimeConnectionAttempt;
+    _hostedProjects?.runtimeDisconnected();
     _runtimeSubscriptionReady = false;
     for (final terminal in _projectTerminals.values) {
       terminal.disconnect();
@@ -3076,6 +3110,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
           client: client,
           deploymentEnvironment: widget.deploymentEnvironment,
           relayOrigin: widget.relayOrigin,
+          hostedProjects: _hostedProjects,
         ),
       ),
       EditionSettingsSection(
@@ -3473,6 +3508,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _productUpdates.addListener(_productUpdateChanged);
+    _hostedProjects?.addListener(_hostedChanged);
     _projects = List<DitchProject>.of(widget.initialProjects);
     _selectedProjectKey = _projects.isEmpty
         ? null
@@ -3491,6 +3527,8 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   @override
   void dispose() {
     _applicationChannel.setMethodCallHandler(null);
+    _hostedProjects?.removeListener(_hostedChanged);
+    _hostedProjects?.dispose();
     _tasks.dispose();
     _projectSidebar.dispose();
     _presentation.removeListener(_interactions.availabilityChanged);
@@ -3547,6 +3585,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _openNotificationTarget(AgentNotificationTarget target) {
+    _hostedProjects?.selectLocal();
     if (_pendingNotificationTarget != target) return;
     final projectIndex = _projects.indexWhere(
       (project) => project.id == target.projectId,
@@ -3597,19 +3636,25 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   Future<void> _addProject() async {
+    if (_hostedProjects != null &&
+        (_hostedProjects.selectedKey != null ||
+            !_hostedProjects.showLocalProjects)) {
+      await _hostedProjects.addProject(context);
+      return;
+    }
     if (!mounted) {
       return;
     }
-    final kind = await showDialog<_AddProjectKind>(
+    final kind = await showDialog<AddProjectKind>(
       context: context,
       builder: (context) => const AddProjectKindDialog(),
     );
     if (kind == null) return;
-    if (kind == _AddProjectKind.github) {
+    if (kind == AddProjectKind.github) {
       await _cloneGitHubProject();
       return;
     }
-    if (kind == _AddProjectKind.remote) {
+    if (kind == AddProjectKind.remote) {
       await _addRemoteProject();
       return;
     }
@@ -4429,6 +4474,16 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _openAttentionSession(AttentionEvent event) {
+    if (event.hostId != null) {
+      setState(() {
+        _editionWorkspace = null;
+        _showBoard = false;
+        _showSkills = false;
+      });
+      _hostedProjects?.openNotification(event);
+      return;
+    }
+    _hostedProjects?.selectLocal();
     if (event.action == AttentionAction.installProductUpdate) {
       unawaited(_installProductUpdate(event));
       return;
@@ -4458,6 +4513,14 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _dismissAttention(AttentionEvent event) {
+    if (event.hostId != null) {
+      unawaited(
+        _dismissHostedAttention(
+          () async => _hostedProjects?.dismissNotification(event),
+        ),
+      );
+      return;
+    }
     setState(() {
       _attention.removeWhere((candidate) => candidate.id == event.id);
       _readAttentionIds.remove(event.id);
@@ -4469,6 +4532,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _markNotificationsRead() {
+    _hostedProjects?.markNotificationsRead();
     final newlyRead = _attention
         .where((event) => !_readAttentionIds.contains(event.id))
         .map((event) => event.id)
@@ -4524,6 +4588,11 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   void _dismissAllNotifications() {
+    unawaited(
+      _dismissHostedAttention(
+        () async => _hostedProjects?.dismissAllNotifications(),
+      ),
+    );
     final events = List<AttentionEvent>.from(_attention);
     setState(() {
       _attention.clear();
@@ -4535,6 +4604,19 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       }
     }
     _scheduleStatusBarUpdate();
+  }
+
+  Future<void> _dismissHostedAttention(Future<void> Function() dismiss) async {
+    try {
+      await dismiss();
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Couldn’t dismiss a notification on the other Mac.'),
+        ),
+      );
+    }
   }
 
   void _resolveAttentionForSession(AgentSession resumedSession) {
@@ -4576,6 +4658,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     if (eventBody is! Map<String, dynamic>) {
       return;
     }
+    _hostedProjects?.runtimeEvent(eventBody);
 
     _tasks.applyEvent(eventBody);
     if (envelopeBody['terminal_output_gap'] == true) {
@@ -4939,7 +5022,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
           identity ??
           '$agentId:${createdAt.toUtc().microsecondsSinceEpoch}:${role.name}',
       role: role,
-      text: text,
+      text: role == ChatMessageRole.system
+          ? codexModelUnavailableMessage(text) ?? text
+          : text,
       createdAt: createdAt,
       turnId: messageJson['turn_id']?.toString(),
       arrival: arrival,
@@ -5471,12 +5556,44 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     }
   }
 
+  Widget _workspaceToolbar(
+    BuildContext context,
+    CommandCenterPresentationState presentation, {
+    required bool showSidebar,
+    required bool showInspector,
+    HostedProject? hostedProject,
+  }) {
+    final peerNotifications = _hostedProjects?.notifications ?? const [];
+    return DitchToolbar(
+      projectName:
+          hostedProject?.name ?? _selectedProjectOrNull?.name ?? 'Projects',
+      projectHost: hostedProject?.hostName,
+      connection: presentation.connection,
+      notifications: [..._attention, ...peerNotifications],
+      unreadNotificationCount:
+          _unreadNotificationCount +
+          peerNotifications.where((event) => !event.isRead).length,
+      sidebarVisible: showSidebar,
+      inspectorVisible: showInspector,
+      onNotificationsViewed: _markNotificationsRead,
+      onOpenNotification: _openAttentionSession,
+      onDismissNotification: _dismissAttention,
+      onDismissAllNotifications: _dismissAllNotifications,
+      onOpenCodexSettings: _openAppSettings,
+      codexAvailable: _codexBinary != null,
+      updateAvailable: _productUpdates.available,
+      onToggleSidebar: _presentation.toggleSidebar,
+      onToggleInspector: _presentation.toggleInspector,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<CommandCenterPresentationState>(
       valueListenable: _presentation,
       builder: (context, presentation, _) {
         return Scaffold(
+          bottomNavigationBar: _hostedProjects?.approvalBanner(context),
           body: LayoutBuilder(
             builder: (context, constraints) {
               if (widget.connectRuntimeOnStart && !_runtimeSnapshotHydrated) {
@@ -5510,8 +5627,14 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                   );
                 }
               }
+              final hostedProject =
+                  !_showBoard && !_showSkills && _editionWorkspace == null
+                  ? _hostedProjects?.selectedProject
+                  : null;
+              final hostedAgentFocused =
+                  hostedProject != null && _hostedProjects!.agentFocused;
               if (_projects.isEmpty) {
-                return CodexOnboardingView(
+                final onboarding = CodexOnboardingView(
                   introduced: _onboardingIntroduced,
                   checking: _codexSetupChecking,
                   updating: _codexSetupUpdating,
@@ -5533,14 +5656,90 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                   onCheckNotifications: _refreshNotificationReadiness,
                   onAddProject: _addProject,
                 );
+                if (_hostedProjects == null) return onboarding;
+                return Column(
+                  children: [
+                    _workspaceToolbar(
+                      context,
+                      presentation,
+                      showSidebar:
+                          presentation.sidebarVisible && !hostedAgentFocused,
+                      showInspector:
+                          hostedProject != null &&
+                          !hostedAgentFocused &&
+                          presentation.inspectorVisible,
+                      hostedProject: hostedProject,
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          if (presentation.sidebarVisible &&
+                              !hostedAgentFocused)
+                            ProjectSidebar(
+                              width: _defaultProjectSidebarWidth,
+                              projects: const [],
+                              controller: _projectSidebar,
+                              remoteHostStatus: const {},
+                              selectedProjectKey: null,
+                              hostedProjects: _hostedProjects.projects,
+                              hostedProjectListStatus:
+                                  _hostedProjects.projectListStatus,
+                              selectedHostedKey: _hostedProjects.selectedKey,
+                              hostSelector: _hostedProjects.selector(context),
+                              onSelectHosted: _hostedProjects.select,
+                              hostedProjectActions:
+                                  _hostedProjects.projectActions,
+                              onAddProject: _addProject,
+                              onSelectProject: (_) {},
+                              onRevealProject: (_) {},
+                              onCopyProjectPath: (_) {},
+                              onReconnectRemoteProject: (_) {},
+                              onDeleteProject: (_) {},
+                              summaryForProject: (_) =>
+                                  const ProjectAgentSummary(
+                                    runningCount: 0,
+                                    stoppedCount: 0,
+                                    hasUnreadResult: false,
+                                  ),
+                            ),
+                          Expanded(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                if (hostedProject == null) onboarding,
+                                if (_hostedProjects.workspace(
+                                      context,
+                                      visible: hostedProject != null,
+                                      showInspector:
+                                          presentation.inspectorVisible,
+                                      inspectorWidth: _inspectorWidth,
+                                    )
+                                    case final workspace?)
+                                  workspace,
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
               }
               final compact = constraints.maxWidth < 760;
               final showSidebar =
-                  presentation.sidebarVisible && _focusedAgentLocalId == null;
+                  presentation.sidebarVisible &&
+                  (hostedProject != null
+                      ? !hostedAgentFocused
+                      : _focusedAgentLocalId == null);
               final showInspector =
                   presentation.inspectorVisible &&
                   !compact &&
                   _focusedAgentLocalId == null;
+              final hostedInspectorVisible =
+                  hostedProject != null &&
+                  !hostedAgentFocused &&
+                  presentation.inspectorVisible;
               final projectSidebarWidth = _projectSidebarWidth.clamp(
                 _minimumProjectSidebarWidth,
                 _maximumProjectSidebarWidth(
@@ -5746,38 +5945,33 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                 );
               }
 
+              Widget inspectorResizeHandle() => WorkspaceResizeHandle(
+                key: const Key('inspector-resize-handle'),
+                onDragUpdate: (delta) {
+                  setState(() {
+                    _inspectorWidth = (inspectorWidth - delta).clamp(
+                      _minimumInspectorWidth,
+                      _maximumInspectorWidth(constraints.maxWidth, showSidebar),
+                    );
+                  });
+                },
+                onDragEnd: _persistPaneWidths,
+                onReset: () {
+                  setState(() => _inspectorWidth = _defaultInspectorWidth);
+                  unawaited(_persistPaneWidths());
+                },
+              );
+
               Widget standardWorkspace({
                 required bool includeInspector,
                 bool hideFileSurface = false,
               }) {
-                return Row(
-                  children: [
-                    Expanded(child: agentsSurface),
-                    if (showInspector && includeInspector) ...[
-                      WorkspaceResizeHandle(
-                        key: const Key('inspector-resize-handle'),
-                        onDragUpdate: (delta) {
-                          setState(() {
-                            _inspectorWidth = (inspectorWidth - delta).clamp(
-                              _minimumInspectorWidth,
-                              _maximumInspectorWidth(
-                                constraints.maxWidth,
-                                showSidebar,
-                              ),
-                            );
-                          });
-                        },
-                        onDragEnd: _persistPaneWidths,
-                        onReset: () {
-                          setState(
-                            () => _inspectorWidth = _defaultInspectorWidth,
-                          );
-                          unawaited(_persistPaneWidths());
-                        },
-                      ),
-                      projectToolsPanel(showFiles: !hideFileSurface),
-                    ],
-                  ],
+                return ProjectWorkspaceSplit(
+                  agents: agentsSurface,
+                  resizeHandle: inspectorResizeHandle(),
+                  inspector: showInspector && includeInspector
+                      ? projectToolsPanel(showFiles: !hideFileSurface)
+                      : null,
                 );
               }
 
@@ -5837,13 +6031,30 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                     if (showSidebar) ...[
                       ProjectSidebar(
                         width: projectSidebarWidth,
-                        projects: _projects,
+                        projects: _hostedProjects?.showLocalProjects == false
+                            ? const []
+                            : _projects,
+                        hostedProjects: _hostedProjects?.projects ?? const [],
+                        hostedProjectListStatus:
+                            _hostedProjects?.projectListStatus,
+                        selectedHostedKey: _hostedProjects?.selectedKey,
+                        hostSelector: _hostedProjects?.selector(context),
+                        hostedProjectActions: _hostedProjects?.projectActions,
+                        onSelectHosted: (project) {
+                          setState(() {
+                            _editionWorkspace = null;
+                            _showBoard = false;
+                            _showSkills = false;
+                          });
+                          _hostedProjects?.select(project);
+                        },
                         remoteHostStatus: _remoteHostStatus,
                         controller: _projectSidebar,
                         selectedProjectKey:
                             (_showBoard ||
                                 _showSkills ||
-                                _editionWorkspace != null)
+                                _editionWorkspace != null ||
+                                _hostedProjects?.selectedKey != null)
                             ? null
                             : _selectedProjectKey,
                         editionNavigation: [
@@ -5875,6 +6086,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                         onAddProject: _addProject,
                         onRenameProject: _renameProject,
                         onSelectProject: (project) {
+                          _hostedProjects?.selectLocal();
                           setState(() {
                             _editionWorkspace = null;
                             _showSkills = false;
@@ -5924,59 +6136,79 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                       ),
                     ],
                     Expanded(
-                      child: _editionWorkspace != null
-                          ? _editionWorkspace!.builder(
-                              _runtimeClient,
-                              _openBoard,
-                              _openTaskAgent,
-                            )
-                          : _showSkills
-                          ? SkillsDirectory(
-                              controller: _tasks.skills,
-                              projects: _taskProjects,
-                              connected:
-                                  presentation.connection ==
-                                  RuntimeConnectionPhase.connected,
-                            )
-                          : _showBoard
-                          ? TaskBoard(
-                              key: ValueKey(_boardProjectId),
-                              controller: _tasks,
-                              projects: _taskProjects,
-                              connected:
-                                  presentation.connection ==
-                                  RuntimeConnectionPhase.connected,
-                              initialProjectId: _boardProjectId,
-                              onRunSelected:
-                                  widget.editionSurface is EditionBoardProvider
-                                  ? (requestId, tasks) =>
-                                        (widget.editionSurface
-                                                as EditionBoardProvider)
-                                            .runBoardTasks(
-                                              _runtimeClient,
-                                              requestId,
-                                              [
-                                                for (final t in tasks)
-                                                  {
-                                                    'task_id': t.id,
-                                                    'revision': t.revision,
-                                                  },
-                                              ],
-                                            )
-                                  : null,
-                              onPause:
-                                  widget.editionSurface is EditionBoardProvider
-                                  ? () =>
-                                        (widget.editionSurface
-                                                as EditionBoardProvider)
-                                            .pauseBoardWork(_runtimeClient)
-                                  : null,
-                              executionProfile: () => _settingsForProject(
-                                _selectedProject.id,
-                              ).protocolValue,
-                              onOpenAgent: _openTaskAgent,
-                            )
-                          : body,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (hostedProject == null)
+                            _editionWorkspace != null
+                                ? _editionWorkspace!.builder(
+                                    _runtimeClient,
+                                    _openBoard,
+                                    _openTaskAgent,
+                                  )
+                                : _showSkills
+                                ? SkillsDirectory(
+                                    controller: _tasks.skills,
+                                    projects: _taskProjects,
+                                    connected:
+                                        presentation.connection ==
+                                        RuntimeConnectionPhase.connected,
+                                  )
+                                : _showBoard
+                                ? TaskBoard(
+                                    key: ValueKey(_boardProjectId),
+                                    controller: _tasks,
+                                    projects: _taskProjects,
+                                    connected:
+                                        presentation.connection ==
+                                        RuntimeConnectionPhase.connected,
+                                    initialProjectId: _boardProjectId,
+                                    onRunSelected:
+                                        widget.editionSurface
+                                            is EditionBoardProvider
+                                        ? (requestId, tasks) =>
+                                              (widget.editionSurface
+                                                      as EditionBoardProvider)
+                                                  .runBoardTasks(
+                                                    _runtimeClient,
+                                                    requestId,
+                                                    [
+                                                      for (final t in tasks)
+                                                        {
+                                                          'task_id': t.id,
+                                                          'revision':
+                                                              t.revision,
+                                                        },
+                                                    ],
+                                                  )
+                                        : null,
+                                    onPause:
+                                        widget.editionSurface
+                                            is EditionBoardProvider
+                                        ? () =>
+                                              (widget.editionSurface
+                                                      as EditionBoardProvider)
+                                                  .pauseBoardWork(
+                                                    _runtimeClient,
+                                                  )
+                                        : null,
+                                    executionProfile: () => _settingsForProject(
+                                      _selectedProject.id,
+                                    ).protocolValue,
+                                    onOpenAgent: _openTaskAgent,
+                                  )
+                                : body,
+                          if (_hostedProjects?.workspace(
+                                context,
+                                visible: hostedProject != null,
+                                showInspector: presentation.inspectorVisible,
+                                inspectorWidth: inspectorWidth,
+                                resizeHandle: inspectorResizeHandle(),
+                              )
+                              case final workspace?)
+                            workspace,
+                        ],
+                      ),
                     ),
                   ],
                 );
@@ -5986,22 +6218,14 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                 color: context.ditch.workspace,
                 child: Column(
                   children: [
-                    DitchToolbar(
-                      projectName: _selectedProject.name,
-                      connection: presentation.connection,
-                      notifications: _attention,
-                      unreadNotificationCount: _unreadNotificationCount,
-                      sidebarVisible: showSidebar,
-                      inspectorVisible: showInspector,
-                      onNotificationsViewed: _markNotificationsRead,
-                      onOpenNotification: _openAttentionSession,
-                      onDismissNotification: _dismissAttention,
-                      onDismissAllNotifications: _dismissAllNotifications,
-                      onOpenCodexSettings: _openAppSettings,
-                      codexAvailable: _codexBinary != null,
-                      updateAvailable: _productUpdates.available,
-                      onToggleSidebar: _presentation.toggleSidebar,
-                      onToggleInspector: _presentation.toggleInspector,
+                    _workspaceToolbar(
+                      context,
+                      presentation,
+                      showSidebar: showSidebar,
+                      showInspector: hostedProject == null
+                          ? showInspector
+                          : hostedInspectorVisible,
+                      hostedProject: hostedProject,
                     ),
                     if (_codexReadiness != null &&
                         _codexReadiness!.ready == false)
@@ -6778,12 +7002,14 @@ class CommercialUpgradeDialog extends StatefulWidget {
     required this.client,
     this.deploymentEnvironment = ditchDeploymentEnvironment,
     this.relayOrigin = ditchRelayOrigin,
+    this.hostedProjects,
     super.key,
   });
 
   final DitchRuntimeClient client;
   final String deploymentEnvironment;
   final String relayOrigin;
+  final HostedProjectsController? hostedProjects;
 
   @override
   State<CommercialUpgradeDialog> createState() =>
@@ -6810,11 +7036,57 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
   String? _installationStatus;
   Timer? _commercialInstallRetryTimer;
   bool _waitingForAgents = false;
+  bool _confirmedMacActivation = false;
+  bool _offerMacVerification = false;
+  bool _openingMacVerification = false;
+
+  Future<void> _refreshMacVerification() async {
+    final hosted = widget.hostedProjects;
+    if (hosted == null || !_macActivated) return;
+    try {
+      final status = await hosted.macVerification();
+      if (mounted)
+        setState(
+          () => _offerMacVerification = status.available && !status.verified,
+        );
+    } on Object {
+      // License management is available independently of Mac verification.
+    }
+  }
+
+  Future<void> _verifyMacForConnections() async {
+    setState(() => _openingMacVerification = true);
+    try {
+      final enrolled = await widget.hostedProjects!.verifyMac(context);
+      if (mounted && enrolled) {
+        setState(() {
+          _offerMacVerification = false;
+          _installationStatus = 'This Mac is ready to connect.';
+        });
+      }
+    } on Object {
+      if (mounted)
+        setState(
+          () => _actionError = 'Couldn’t set up this Mac for connections.',
+        );
+    } finally {
+      if (mounted) setState(() => _openingMacVerification = false);
+    }
+  }
+
+  bool get _macActivated {
+    final installation = _entitlement?['installation'];
+    if (installation is Map) {
+      return installation['machine_state'] == 'active' &&
+          installation['activation_state'] == 'active';
+    }
+    return _confirmedMacActivation;
+  }
 
   @override
   void initState() {
     super.initState();
-    unawaited(_loadCommercialState());
+    unawaited(_loadCommercialState().then((_) => _refreshMacVerification()));
   }
 
   @override
@@ -6862,6 +7134,7 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
         _installedRuntime = runtime;
         _catalog = catalog;
         _entitlement = entitlement;
+        _confirmedMacActivation = false;
         _loading = false;
       });
     }
@@ -7125,9 +7398,9 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
       // consume Relay activation requests. The eventual release request still
       // revalidates device access before authorizing any download.
       final entitlement =
-          automaticRetry &&
-              runtime.edition == 'community' &&
-              _entitlement != null
+          _entitlement != null &&
+              (_macActivated ||
+                  (automaticRetry && runtime.edition == 'community'))
           ? _entitlement!
           : await widget.client.activateCommercialDevice();
       if (!mounted) return;
@@ -7139,7 +7412,8 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
       if (!DitchCurrentLicense.fromEntitlement(
             entitlement,
           ).hasCommercialAccess ||
-          entitlement['active'] != true) {
+          entitlement['active'] != true ||
+          (entitlement['installation'] is Map && !_macActivated)) {
         throw const FormatException(
           'Relay has not confirmed Commercial access for this Mac.',
         );
@@ -7148,9 +7422,10 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
         _stopDeferredInstallRetry();
         setState(() {
           _busy = false;
-          _installationStatus =
-              'Commercial is active on this Mac. Remote Control is ready.';
+          _confirmedMacActivation = true;
+          _installationStatus = null;
         });
+        unawaited(_refreshMacVerification());
         return;
       }
       if (runtime.edition != 'community') {
@@ -7209,7 +7484,12 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
         _busy = false;
         _entitlement = entitlement;
       });
-      if (entitlement['active'] == true) {
+      if (entitlement['installation'] is Map && !_macActivated) {
+        setState(
+          () => _actionError =
+              'This Mac is no longer activated. Review its current status before retrying.',
+        );
+      } else if (entitlement['active'] == true) {
         await _completeCommercialActivation();
       } else {
         setState(
@@ -7218,11 +7498,26 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
         );
       }
     } on Object catch (error) {
-      debugPrint('Commercial license activation failed: $error');
       if (mounted) {
         setState(() {
           _busy = false;
-          _actionError = 'The Ditch license could not be activated.';
+          _actionError = switch (error) {
+            DitchRuntimeException(code: 'mac_slot_unavailable', :final message)
+                when message.startsWith('No Mac slots available.') =>
+              message,
+            DitchRuntimeException(code: 'license_invalid') =>
+              'This license key could not be verified.',
+            DitchRuntimeException(code: 'owner_conflict') =>
+              'This Mac belongs to another licensed setup.',
+            DitchRuntimeException(code: 'license_first_mac_required') =>
+              'Activate this license on its designated first Mac, or contact your license administrator.',
+            DitchRuntimeException(
+              code: 'commercial_activation_network_failed',
+            ) =>
+              'Activation could not be confirmed. Try again to check the same request.',
+            DitchRuntimeException(:final message) => message,
+            _ => 'The Ditch license could not be activated.',
+          };
         });
       }
     }
@@ -7568,26 +7863,33 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
                     '${entitlement?['mac_slots'] ?? 0} Mac slots · ${entitlement?['iphone_slots'] ?? 0} iPhone slots',
                   ),
                   const SizedBox(height: 12),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: FilledButton(
-                      key: Key(
-                        _installedRuntime?.edition == 'commercial'
-                            ? 'activate-commercial-device'
-                            : 'install-commercial-build',
-                      ),
-                      onPressed: _busy || _installedRuntime == null
-                          ? null
-                          : _completeCommercialActivation,
-                      child: Text(
-                        _waitingForAgents
-                            ? 'Check again'
-                            : _installedRuntime?.edition == 'commercial'
-                            ? 'Activate on this Mac'
-                            : 'Install Commercial',
+                  if (_installedRuntime?.edition == 'commercial' &&
+                      _macActivated)
+                    const Text(
+                      'Activated on this Mac',
+                      key: Key('commercial-installation-status'),
+                    )
+                  else
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton(
+                        key: Key(
+                          _installedRuntime?.edition == 'commercial'
+                              ? 'activate-commercial-device'
+                              : 'install-commercial-build',
+                        ),
+                        onPressed: _busy || _installedRuntime == null
+                            ? null
+                            : _completeCommercialActivation,
+                        child: Text(
+                          _waitingForAgents
+                              ? 'Check again'
+                              : _installedRuntime?.edition == 'commercial'
+                              ? 'Activate on this Mac'
+                              : 'Install Commercial',
+                        ),
                       ),
                     ),
-                  ),
                   const SizedBox(height: 8),
                   if (entitlement?['billing_management_available'] == true)
                     Align(
@@ -7677,6 +7979,27 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
                   ],
                 ),
               ],
+              if (_entitlement?['installation'] case {
+                'machine_id': final String id,
+              } when !_macActivated || _offerMacVerification)
+                TextButton(
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: id));
+                    if (mounted) {
+                      setState(
+                        () => _installationStatus = 'Mac setup ID copied.',
+                      );
+                    }
+                  },
+                  child: const Text('Copy Mac setup ID'),
+                ),
+              if (_macActivated && _offerMacVerification)
+                TextButton(
+                  onPressed: _openingMacVerification
+                      ? null
+                      : _verifyMacForConnections,
+                  child: const Text('Set up Mac connections'),
+                ),
               if (_actionError != null) ...[
                 const SizedBox(height: 10),
                 SelectableText(
@@ -7712,6 +8035,7 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
 class DitchToolbar extends StatelessWidget {
   const DitchToolbar({
     required this.projectName,
+    this.projectHost,
     required this.connection,
     required this.notifications,
     required this.unreadNotificationCount,
@@ -7730,6 +8054,7 @@ class DitchToolbar extends StatelessWidget {
   });
 
   final String projectName;
+  final String? projectHost;
   final RuntimeConnectionPhase connection;
   final List<AttentionEvent> notifications;
   final int unreadNotificationCount;
@@ -7774,11 +8099,28 @@ class DitchToolbar extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: Text(
-                projectName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium,
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      projectName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                  ),
+                  if (projectHost case final host?) ...[
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        host,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelSmall,
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
             if (connectionStatus != null) ...[
@@ -7853,7 +8195,11 @@ class DitchToolbar extends StatelessWidget {
               onDismissAll: onDismissAllNotifications,
             ),
             IconButton(
-              tooltip: inspectorVisible ? 'Hide terminal' : 'Show terminal',
+              tooltip: projectHost == null
+                  ? (inspectorVisible ? 'Hide terminal' : 'Show terminal')
+                  : (inspectorVisible
+                        ? 'Hide project tools'
+                        : 'Show project tools'),
               onPressed: onToggleInspector,
               icon: Icon(
                 inspectorVisible
@@ -8196,6 +8542,7 @@ class _NotificationCenterItem extends StatelessWidget {
     final project = event.projectName?.trim();
     final agent = event.agentName?.trim();
     final source = [
+      if (event.hostName case final host?) host,
       if (project != null && project.isNotEmpty) project,
       if (agent != null && agent.isNotEmpty) agent,
     ].join(' · ');
@@ -8286,10 +8633,12 @@ class AgentsSurface extends StatelessWidget {
     required this.onFocusAgent,
     required this.onToggleExpanded,
     this.onOpenBoard,
+    this.showTitle = true,
     super.key,
   });
 
   final VoidCallback? onOpenBoard;
+  final bool showTitle;
   final List<AgentSession> sessions;
   final String? expandedAgentLocalId;
   final String? focusedAgentLocalId;
@@ -8301,14 +8650,14 @@ class AgentsSurface extends StatelessWidget {
   final Key Function(String agentId) headerKeyForAgent;
   final String initialPrompt;
   final String? effectiveCodexHome;
-  final VoidCallback onStartCodex;
+  final VoidCallback? onStartCodex;
   final Future<bool> Function(String)? onStartPrompt;
   final Future<bool> Function(AgentSession session, String prompt)
   onSubmitPrompt;
   final ValueChanged<AgentSession> onLoadMessages;
   final ValueChanged<AgentSession> onStopCodex;
-  final ValueChanged<AgentSession> onDeleteAgent;
-  final void Function(AgentSession session, String? title) onRenameAgent;
+  final ValueChanged<AgentSession>? onDeleteAgent;
+  final void Function(AgentSession session, String? title)? onRenameAgent;
   final bool Function(AgentSession session) hasUnreadResult;
   final ValueChanged<AgentSession?> onFocusAgent;
   final ValueChanged<AgentSession> onToggleExpanded;
@@ -8325,12 +8674,15 @@ class AgentsSurface extends StatelessWidget {
             if (focusedAgentLocalId == null) ...[
               Row(
                 children: [
-                  Expanded(
-                    child: Text(
-                      'Agents',
-                      style: Theme.of(context).textTheme.headlineSmall,
-                    ),
-                  ),
+                  if (showTitle)
+                    Expanded(
+                      child: Text(
+                        'Agents',
+                        style: Theme.of(context).textTheme.headlineSmall,
+                      ),
+                    )
+                  else
+                    const Spacer(),
                   if ((showUnfinishedFeatureControls ||
                           showGitHubBoardControls) &&
                       onOpenBoard != null)
@@ -8369,6 +8721,7 @@ class AgentsSurface extends StatelessWidget {
                 initialPrompt: initialPrompt,
                 effectiveCodexHome: effectiveCodexHome,
                 onStartPrompt: onStartPrompt ?? (_) async => false,
+                startPromptEnabled: onStartCodex != null,
                 onToggleExpanded: onToggleExpanded,
                 onSubmitPrompt: onSubmitPrompt,
                 onLoadMessages: onLoadMessages,
@@ -8399,6 +8752,7 @@ class AgentSessionList extends StatelessWidget {
     required this.initialPrompt,
     this.effectiveCodexHome,
     required this.onStartPrompt,
+    this.startPromptEnabled = true,
     required this.onToggleExpanded,
     required this.onSubmitPrompt,
     this.onLoadMessages = _ignoreAgentSession,
@@ -8422,13 +8776,14 @@ class AgentSessionList extends StatelessWidget {
   final String initialPrompt;
   final String? effectiveCodexHome;
   final Future<bool> Function(String) onStartPrompt;
+  final bool startPromptEnabled;
   final ValueChanged<AgentSession> onToggleExpanded;
   final Future<bool> Function(AgentSession session, String prompt)
   onSubmitPrompt;
   final ValueChanged<AgentSession> onLoadMessages;
   final ValueChanged<AgentSession> onStopCodex;
-  final ValueChanged<AgentSession> onDeleteAgent;
-  final void Function(AgentSession session, String? title) onRenameAgent;
+  final ValueChanged<AgentSession>? onDeleteAgent;
+  final void Function(AgentSession session, String? title)? onRenameAgent;
   final bool Function(AgentSession session) hasUnreadResult;
   final ValueChanged<AgentSession?> onFocusAgent;
 
@@ -8467,6 +8822,7 @@ class AgentSessionList extends StatelessWidget {
                 initialPrompt: initialPrompt,
                 hasSession: false,
                 isWorking: false,
+                enabled: startPromptEnabled,
                 autofocusAfterInitialPositioning: true,
                 onSubmitPrompt: onStartPrompt,
                 onStopCodex: () {},
@@ -8505,8 +8861,12 @@ class AgentSessionList extends StatelessWidget {
               effectiveCodexHome: effectiveCodexHome,
               onTap: () {},
               onEnlarge: () => onFocusAgent(null),
-              onDelete: () => onDeleteAgent(focusedSession),
-              onRename: (title) => onRenameAgent(focusedSession, title),
+              onDelete: onDeleteAgent == null
+                  ? null
+                  : () => onDeleteAgent!(focusedSession),
+              onRename: onRenameAgent == null
+                  ? null
+                  : (title) => onRenameAgent!(focusedSession, title),
               onSubmitPrompt: (prompt) =>
                   onSubmitPrompt(focusedSession, prompt),
               onLoadMessages: () => onLoadMessages(focusedSession),
@@ -8536,8 +8896,10 @@ class AgentSessionList extends StatelessWidget {
         effectiveCodexHome: effectiveCodexHome,
         onTap: () => onToggleExpanded(session),
         onEnlarge: () => onFocusAgent(session),
-        onDelete: () => onDeleteAgent(session),
-        onRename: (title) => onRenameAgent(session, title),
+        onDelete: onDeleteAgent == null ? null : () => onDeleteAgent!(session),
+        onRename: onRenameAgent == null
+            ? null
+            : (title) => onRenameAgent!(session, title),
         onSubmitPrompt: (prompt) => onSubmitPrompt(session, prompt),
         onLoadMessages: () => onLoadMessages(session),
         onStopCodex: () => onStopCodex(session),
@@ -8568,8 +8930,12 @@ class AgentSessionList extends StatelessWidget {
               effectiveCodexHome: effectiveCodexHome,
               onTap: () => onToggleExpanded(session),
               onEnlarge: () => onFocusAgent(session),
-              onDelete: () => onDeleteAgent(session),
-              onRename: (title) => onRenameAgent(session, title),
+              onDelete: onDeleteAgent == null
+                  ? null
+                  : () => onDeleteAgent!(session),
+              onRename: onRenameAgent == null
+                  ? null
+                  : (title) => onRenameAgent!(session, title),
               onSubmitPrompt: (prompt) => onSubmitPrompt(session, prompt),
               onLoadMessages: () => onLoadMessages(session),
               onStopCodex: () => onStopCodex(session),
@@ -8737,8 +9103,8 @@ class ExpandableAgentPanel extends StatelessWidget {
   final String? effectiveCodexHome;
   final VoidCallback onTap;
   final VoidCallback onEnlarge;
-  final VoidCallback onDelete;
-  final ValueChanged<String?> onRename;
+  final VoidCallback? onDelete;
+  final ValueChanged<String?>? onRename;
   final Future<bool> Function(String) onSubmitPrompt;
   final VoidCallback onLoadMessages;
   final VoidCallback onStopCodex;
@@ -8765,15 +9131,20 @@ class ExpandableAgentPanel extends StatelessWidget {
                   Row(
                     children: [
                       Flexible(
-                        child: EditableAgentTitle(
-                          title: session.displayName,
-                          hasOverride:
-                              session.userTitle?.trim().isNotEmpty ?? false,
-                          onRename: onRename,
-                          usesOssModel:
-                              session.executionSettings.inferenceEndpointId !=
-                              null,
-                        ),
+                        child: onRename == null
+                            ? Text(session.displayName)
+                            : EditableAgentTitle(
+                                title: session.displayName,
+                                hasOverride:
+                                    session.userTitle?.trim().isNotEmpty ??
+                                    false,
+                                onRename: onRename!,
+                                usesOssModel:
+                                    session
+                                        .executionSettings
+                                        .inferenceEndpointId !=
+                                    null,
+                              ),
                       ),
                       if (hasUnreadResult) ...[
                         const SizedBox(width: 8),
@@ -8884,7 +9255,7 @@ class ExpandableAgentPanel extends StatelessWidget {
           hasSession: session.hasCodexThread,
           isWorking: session.isWorking,
           canStop: session.canStop,
-          enabled: !resumeBlocked && !stopping,
+          enabled: session.allowPrompts && !resumeBlocked && !stopping,
           disabledMessage: stopping
               ? 'Stopping Codex and waiting for the thread to be released…'
               : resumeBlockedMessage,
@@ -10024,6 +10395,30 @@ class AgentChatBubble extends StatelessWidget {
   }
 }
 
+class ProjectWorkspaceSplit extends StatelessWidget {
+  const ProjectWorkspaceSplit({
+    required this.agents,
+    this.resizeHandle,
+    this.inspector,
+    super.key,
+  });
+
+  final Widget agents;
+  final Widget? resizeHandle;
+  final Widget? inspector;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      Expanded(child: agents),
+      if (inspector case final pane?) ...[
+        resizeHandle ?? const VerticalDivider(width: 1),
+        pane,
+      ],
+    ],
+  );
+}
+
 class ProjectToolsPanel extends StatefulWidget {
   const ProjectToolsPanel({
     required this.width,
@@ -10276,6 +10671,7 @@ class ProjectFilesBody extends StatelessWidget {
     required this.onReload,
     required this.onOverwrite,
     required this.onPresentationChanged,
+    this.onCloseEditor,
     super.key,
   });
 
@@ -10283,13 +10679,14 @@ class ProjectFilesBody extends StatelessWidget {
   final TerminalPresentation presentation;
   final ValueChanged<ProjectFileEntry> onToggleDirectory;
   final ValueChanged<ProjectFileEntry> onOpenFile;
-  final ValueChanged<ProjectFileEntry> onRevealFile;
+  final ValueChanged<ProjectFileEntry>? onRevealFile;
   final ValueChanged<ProjectFileEntry> onCopyFilePath;
   final VoidCallback? onBack;
   final VoidCallback? onSave;
   final VoidCallback? onReload;
   final VoidCallback? onOverwrite;
   final ValueChanged<TerminalPresentation> onPresentationChanged;
+  final VoidCallback? onCloseEditor;
 
   Future<void> _showContextMenu(
     BuildContext context,
@@ -10337,8 +10734,9 @@ class ProjectFilesBody extends StatelessWidget {
         onBack: onBack!,
         onSave: onSave!,
         onReload: onReload!,
-        onOverwrite: onOverwrite!,
+        onOverwrite: onOverwrite,
         onPresentationChanged: onPresentationChanged,
+        onClose: onCloseEditor,
       );
     }
     if (!state.directories.containsKey('') &&
@@ -10404,12 +10802,14 @@ class ProjectFilesBody extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontSize: 13),
                         ),
-                        trailing: IconButton(
-                          tooltip: 'Reveal in Finder',
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => onRevealFile(entry),
-                          icon: const Icon(Icons.open_in_new, size: 15),
-                        ),
+                        trailing: onRevealFile == null
+                            ? null
+                            : IconButton(
+                                tooltip: 'Reveal in Finder',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => onRevealFile!(entry),
+                                icon: const Icon(Icons.open_in_new, size: 15),
+                              ),
                         onTap: entry.isDirectory
                             ? () => onToggleDirectory(entry)
                             : entry.isFile
@@ -10484,7 +10884,7 @@ class ProjectFileEditorBody extends StatelessWidget {
   final VoidCallback onBack;
   final VoidCallback onSave;
   final VoidCallback onReload;
-  final VoidCallback onOverwrite;
+  final VoidCallback? onOverwrite;
   final ValueChanged<TerminalPresentation> onPresentationChanged;
   final VoidCallback? onClose;
 
@@ -10583,7 +10983,7 @@ class ProjectFileEditorBody extends StatelessWidget {
                       onPressed: onReload,
                       child: const Text('Reload'),
                     ),
-                    if (document.conflict)
+                    if (document.conflict && onOverwrite != null)
                       TextButton(
                         onPressed: onOverwrite,
                         child: const Text('Overwrite'),
@@ -10778,6 +11178,11 @@ class ProjectTerminalHeader extends StatelessWidget {
     required this.onPresentationChanged,
     this.onClose,
     this.terminal,
+    this.canRestoreShell = true,
+    this.canRestart = true,
+    this.showUnavailableIndicator = true,
+    this.terminalAction,
+    this.showPresentationActions = true,
     super.key,
   });
 
@@ -10788,6 +11193,11 @@ class ProjectTerminalHeader extends StatelessWidget {
   final VoidCallback onTitleTap;
   final ValueChanged<TerminalPresentation> onPresentationChanged;
   final VoidCallback? onClose;
+  final bool canRestoreShell;
+  final bool canRestart;
+  final bool showUnavailableIndicator;
+  final Widget? terminalAction;
+  final bool showPresentationActions;
 
   void _toggle(TerminalPresentation target) {
     onPresentationChanged(
@@ -10829,6 +11239,7 @@ class ProjectTerminalHeader extends StatelessWidget {
                             _ProjectTerminalStatus(
                               session: session,
                               showIdle: true,
+                              canRestoreShell: canRestoreShell,
                             )
                           else
                             const Icon(Icons.terminal, size: 17),
@@ -10844,8 +11255,12 @@ class ProjectTerminalHeader extends StatelessWidget {
                         if (constraints.maxWidth < 128)
                           if (terminal
                               case final ProjectTerminalSession session)
-                            _ProjectTerminalStatus(session: session),
-                        if (!terminalAvailable &&
+                            _ProjectTerminalStatus(
+                              session: session,
+                              canRestoreShell: canRestoreShell,
+                            ),
+                        if (showUnavailableIndicator &&
+                            !terminalAvailable &&
                             constraints.maxWidth >= 96) ...[
                           const SizedBox(width: 6),
                           const Icon(Icons.more_horiz, size: 18),
@@ -10856,7 +11271,10 @@ class ProjectTerminalHeader extends StatelessWidget {
                 ),
               ),
             ),
-            if (terminal case final ProjectTerminalSession session)
+            if (terminalAction case final Widget action)
+              action
+            else if (terminal case final ProjectTerminalSession session
+                when canRestart)
               ListenableBuilder(
                 listenable: session,
                 builder: (context, _) => IconButton(
@@ -10872,42 +11290,44 @@ class ProjectTerminalHeader extends StatelessWidget {
                   icon: const Icon(Icons.refresh, size: 18),
                 ),
               ),
-            IconButton(
-              key: const Key('terminal-expand-horizontal'),
-              tooltip: 'Expand terminal horizontally',
-              onPressed: () => _toggle(TerminalPresentation.horizontal),
-              icon: Icon(
-                Icons.swap_horiz,
-                size: 18,
-                color: presentation == TerminalPresentation.horizontal
-                    ? context.ditch.accent
-                    : null,
+            if (showPresentationActions) ...[
+              IconButton(
+                key: const Key('terminal-expand-horizontal'),
+                tooltip: 'Expand terminal horizontally',
+                onPressed: () => _toggle(TerminalPresentation.horizontal),
+                icon: Icon(
+                  Icons.swap_horiz,
+                  size: 18,
+                  color: presentation == TerminalPresentation.horizontal
+                      ? context.ditch.accent
+                      : null,
+                ),
               ),
-            ),
-            IconButton(
-              key: const Key('terminal-expand-vertical'),
-              tooltip: 'Expand terminal vertically',
-              onPressed: () => _toggle(TerminalPresentation.vertical),
-              icon: Icon(
-                Icons.swap_vert,
-                size: 18,
-                color: presentation == TerminalPresentation.vertical
-                    ? context.ditch.accent
-                    : null,
+              IconButton(
+                key: const Key('terminal-expand-vertical'),
+                tooltip: 'Expand terminal vertically',
+                onPressed: () => _toggle(TerminalPresentation.vertical),
+                icon: Icon(
+                  Icons.swap_vert,
+                  size: 18,
+                  color: presentation == TerminalPresentation.vertical
+                      ? context.ditch.accent
+                      : null,
+                ),
               ),
-            ),
-            IconButton(
-              key: const Key('terminal-maximize'),
-              tooltip: 'Maximize terminal',
-              onPressed: () => _toggle(TerminalPresentation.maximized),
-              icon: Icon(
-                Icons.fullscreen,
-                size: 19,
-                color: presentation == TerminalPresentation.maximized
-                    ? context.ditch.accent
-                    : null,
+              IconButton(
+                key: const Key('terminal-maximize'),
+                tooltip: 'Maximize terminal',
+                onPressed: () => _toggle(TerminalPresentation.maximized),
+                icon: Icon(
+                  Icons.fullscreen,
+                  size: 19,
+                  color: presentation == TerminalPresentation.maximized
+                      ? context.ditch.accent
+                      : null,
+                ),
               ),
-            ),
+            ],
             const SizedBox(width: 4),
           ],
         ),
@@ -10918,9 +11338,14 @@ class ProjectTerminalHeader extends StatelessWidget {
 
 /// Recovery details belong to the header; the PTY viewport never changes size.
 class _ProjectTerminalStatus extends StatelessWidget {
-  const _ProjectTerminalStatus({required this.session, this.showIdle = false});
+  const _ProjectTerminalStatus({
+    required this.session,
+    this.showIdle = false,
+    this.canRestoreShell = true,
+  });
   final ProjectTerminalSession session;
   final bool showIdle;
+  final bool canRestoreShell;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -10947,11 +11372,13 @@ class _ProjectTerminalStatus extends StatelessWidget {
             : const SizedBox.shrink();
       }
       final canReconnect =
+          canRestoreShell &&
           !session.outputGap &&
           !session.isRestarting &&
           (session.state == ProjectTerminalState.disconnected ||
               session.state == ProjectTerminalState.failed);
       final canResume =
+          canRestoreShell &&
           !session.outputGap &&
           session.state == ProjectTerminalState.ready &&
           session.uncertainDelivery;
@@ -10993,10 +11420,12 @@ class _ProjectTerminalStatus extends StatelessWidget {
   );
 }
 
-enum _AddProjectKind { local, remote, github }
+enum AddProjectKind { local, remote, github }
 
 class AddProjectKindDialog extends StatelessWidget {
-  const AddProjectKindDialog({super.key});
+  const AddProjectKindDialog({this.hostName, super.key});
+
+  final String? hostName;
 
   @override
   Widget build(BuildContext context) => AlertDialog(
@@ -11012,22 +11441,32 @@ class AddProjectKindDialog extends StatelessWidget {
           ListTile(
             leading: const Icon(Icons.laptop_mac_outlined),
             title: const Text('Local Project'),
-            subtitle: const Text('Runs on this Mac'),
-            onTap: () => Navigator.pop(context, _AddProjectKind.local),
+            subtitle: Text(
+              hostName == null ? 'Runs on this Mac' : 'Runs on $hostName',
+            ),
+            onTap: () => Navigator.pop(context, AddProjectKind.local),
           ),
           const SizedBox(height: 8),
           ListTile(
             leading: const GitHubMark(size: 24),
             title: const Text('GitHub'),
-            subtitle: const Text('Clone a repository onto this Mac'),
-            onTap: () => Navigator.pop(context, _AddProjectKind.github),
+            subtitle: Text(
+              hostName == null
+                  ? 'Clone a repository onto this Mac'
+                  : 'Clone a repository onto $hostName',
+            ),
+            onTap: () => Navigator.pop(context, AddProjectKind.github),
           ),
           const SizedBox(height: 8),
           ListTile(
             leading: const Icon(Icons.dns_outlined),
             title: const Text('Remote Project'),
-            subtitle: const Text('Runs on a machine over SSH'),
-            onTap: () => Navigator.pop(context, _AddProjectKind.remote),
+            subtitle: Text(
+              hostName == null
+                  ? 'Runs on a machine over SSH'
+                  : 'Connects over SSH from $hostName',
+            ),
+            onTap: () => Navigator.pop(context, AddProjectKind.remote),
           ),
         ],
       ),
@@ -11092,14 +11531,16 @@ class AddRemoteProjectDialog extends StatefulWidget {
     this.repairOnly = false,
     this.requireCodexSandbox = false,
     this.requireOpenAIAuth = true,
+    this.hostName,
     super.key,
   });
-  final DitchRuntimeClient client;
+  final RemoteProjectSetupClient client;
   final String? initialAlias;
   final Map<String, dynamic>? initialSetup;
   final bool repairOnly;
   final bool requireCodexSandbox;
   final bool requireOpenAIAuth;
+  final String? hostName;
 
   @override
   State<AddRemoteProjectDialog> createState() => _AddRemoteProjectDialogState();
@@ -11558,7 +11999,11 @@ class _AddRemoteProjectDialogState extends State<AddRemoteProjectDialog> {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
-            child: Text(dialogTitle),
+            child: Text(
+              widget.hostName == null
+                  ? dialogTitle
+                  : '$dialogTitle · ${widget.hostName}',
+            ),
           ),
         ],
       ),
@@ -11816,7 +12261,7 @@ class CodexAuthenticationDialog extends StatefulWidget {
     this.sandboxSetup = false,
     super.key,
   });
-  final DitchRuntimeClient client;
+  final RemoteProjectSetupClient client;
   final String alias;
   final bool sandboxSetup;
 
@@ -11832,9 +12277,12 @@ class _CodexAuthenticationDialogState extends State<CodexAuthenticationDialog> {
   );
   String? terminalId;
   Timer? timer;
+  StreamSubscription<void>? terminalSignals;
   bool polling = false;
+  bool outputDirty = false;
   bool closing = false;
   String? error;
+  bool awaitingMacAuthorization = false;
 
   @override
   void initState() {
@@ -11852,29 +12300,71 @@ class _CodexAuthenticationDialogState extends State<CodexAuthenticationDialog> {
         return;
       }
       terminalId = id;
+      awaitingMacAuthorization = true;
       terminal.onOutput = (data) {
-        unawaited(widget.client.writeSetupTerminal(id, utf8.encode(data)));
+        if (!awaitingMacAuthorization) {
+          unawaited(
+            _sendTerminal(
+              () => widget.client.writeSetupTerminal(id, utf8.encode(data)),
+            ),
+          );
+        }
       };
       terminal.onResize = (columns, rows, _, _) {
-        unawaited(widget.client.resizeSetupTerminal(id, columns, rows));
+        if (!awaitingMacAuthorization) {
+          unawaited(
+            _sendTerminal(
+              () => widget.client.resizeSetupTerminal(id, columns, rows),
+            ),
+          );
+        }
       };
-      timer = Timer.periodic(
-        const Duration(milliseconds: 150),
-        (_) => unawaited(_poll()),
-      );
+      final client = widget.client;
+      if (client is RemoteSetupTerminalSignals) {
+        terminalSignals = (client as RemoteSetupTerminalSignals)
+            .setupTerminalSignals(id)
+            .listen((_) => unawaited(_poll()));
+      } else {
+        timer = Timer.periodic(
+          const Duration(milliseconds: 150),
+          (_) => unawaited(_poll()),
+        );
+      }
       await _poll();
     } on Object catch (caught) {
       if (mounted) setState(() => error = '$caught');
     }
   }
 
+  Future<void> _sendTerminal(Future<void> Function() send) async {
+    try {
+      await send();
+    } on Object catch (failure) {
+      if (mounted) setState(() => error = '$failure');
+    }
+  }
+
   Future<void> _poll() async {
     final id = terminalId;
-    if (id == null || polling) return;
+    if (id == null) return;
+    if (polling) {
+      outputDirty = true;
+      return;
+    }
     polling = true;
+    outputDirty = false;
     try {
       final chunk = await widget.client.takeSetupTerminalOutput(id);
+      if (!mounted || terminalId != id) return;
+      final waiting =
+          chunk['phase'] == 'waiting' || chunk['phase'] == 'connecting';
+      if (waiting != awaitingMacAuthorization) {
+        setState(() => awaitingMacAuthorization = waiting);
+      }
       final raw = chunk['data'];
+      if (terminalSignals != null && raw is List && raw.length >= 32768) {
+        outputDirty = true;
+      }
       if (raw is List && raw.isNotEmpty) {
         terminal.write(
           utf8.decode(
@@ -11885,6 +12375,9 @@ class _CodexAuthenticationDialogState extends State<CodexAuthenticationDialog> {
       }
       if (chunk['exited'] == true) {
         timer?.cancel();
+        await terminalSignals?.cancel();
+        terminalSignals = null;
+        outputDirty = false;
         final status = await widget.client.checkRemoteSetup(
           alias: widget.alias,
         );
@@ -11911,8 +12404,13 @@ class _CodexAuthenticationDialogState extends State<CodexAuthenticationDialog> {
       }
     } on Object catch (caught) {
       if (mounted) setState(() => error = '$caught');
+      timer?.cancel();
+      await terminalSignals?.cancel();
+      terminalSignals = null;
+      outputDirty = false;
     } finally {
       polling = false;
+      if (outputDirty && mounted && terminalId != null) unawaited(_poll());
     }
   }
 
@@ -11927,6 +12425,8 @@ class _CodexAuthenticationDialogState extends State<CodexAuthenticationDialog> {
     timer?.cancel();
     final id = terminalId;
     terminalId = null;
+    await terminalSignals?.cancel();
+    terminalSignals = null;
     if (id != null) {
       try {
         await widget.client.closeSetupTerminal(id);
@@ -11960,6 +12460,10 @@ class _CodexAuthenticationDialogState extends State<CodexAuthenticationDialog> {
             ),
           ),
           const SizedBox(height: 10),
+          if (awaitingMacAuthorization)
+            const Text(
+              'Approve this setup terminal in Ditch on the Mac that owns the project.',
+            ),
           Expanded(
             child: DecoratedBox(
               decoration: BoxDecoration(
@@ -12078,7 +12582,14 @@ class _AddSshHostDialogState extends State<AddSshHostDialog> {
 }
 
 class AddProjectDialog extends StatefulWidget {
-  const AddProjectDialog({super.key});
+  const AddProjectDialog({
+    this.chooseDirectory,
+    this.inspectRepository,
+    super.key,
+  });
+
+  final Future<String?> Function(BuildContext)? chooseDirectory;
+  final Future<bool> Function(String)? inspectRepository;
 
   @override
   State<AddProjectDialog> createState() => _AddProjectDialogState();
@@ -12095,36 +12606,49 @@ class _AddProjectDialogState extends State<AddProjectDialog> {
   ProjectGitPolicy? _gitPolicy;
   bool _showValidation = false;
 
+  String? _browseError;
+
   Future<void> _browseForFolder() async {
-    final path = await _projectPickerChannel.invokeMethod<String>(
-      'chooseDirectory',
-    );
-    if (path == null || path.trim().isEmpty || !mounted) {
-      return;
+    try {
+      final picker = widget.chooseDirectory;
+      final path = picker == null
+          ? await _projectPickerChannel.invokeMethod<String>('chooseDirectory')
+          : await picker(context);
+      if (path == null || path.trim().isEmpty || !mounted) return;
+      final normalized = path.trim();
+      final segments = Uri.directory(
+        normalized,
+      ).pathSegments.where((segment) => segment.isNotEmpty).toList();
+      setState(() {
+        _path.text = normalized;
+        _checkingGit = true;
+        _isGitRepository = null;
+        _gitPolicy = null;
+        _browseError = null;
+        if (_name.text.trim().isEmpty && segments.isNotEmpty) {
+          _name.text = segments.last;
+        }
+      });
+      final inspect = widget.inspectRepository;
+      final isGitRepository = inspect == null
+          ? isInsideGitWorkTree(normalized)
+          : await inspect(normalized);
+      if (!mounted || _path.text != normalized) return;
+      setState(() {
+        _checkingGit = false;
+        _isGitRepository = isGitRepository;
+        _gitPolicy = isGitRepository
+            ? ProjectGitPolicy.requireRepository
+            : null;
+        _showValidation = !isGitRepository;
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _checkingGit = false;
+        _browseError = '$error';
+      });
     }
-    final normalized = path.trim();
-    final segments = Uri.directory(
-      normalized,
-    ).pathSegments.where((segment) => segment.isNotEmpty).toList();
-    setState(() {
-      _path.text = normalized;
-      _checkingGit = true;
-      _isGitRepository = null;
-      _gitPolicy = null;
-      if (_name.text.trim().isEmpty && segments.isNotEmpty) {
-        _name.text = segments.last;
-      }
-    });
-    final isGitRepository = isInsideGitWorkTree(normalized);
-    if (!mounted || _path.text != normalized) {
-      return;
-    }
-    setState(() {
-      _checkingGit = false;
-      _isGitRepository = isGitRepository;
-      _gitPolicy = isGitRepository ? ProjectGitPolicy.requireRepository : null;
-      _showValidation = !isGitRepository;
-    });
   }
 
   @override
@@ -12152,7 +12676,7 @@ class _AddProjectDialogState extends State<AddProjectDialog> {
             Align(
               alignment: Alignment.centerLeft,
               child: FilledButton.tonalIcon(
-                onPressed: _browseForFolder,
+                onPressed: _checkingGit ? null : _browseForFolder,
                 icon: const Icon(Icons.folder_open),
                 label: const Text('Browse Folder…'),
               ),
@@ -12163,6 +12687,7 @@ class _AddProjectDialogState extends State<AddProjectDialog> {
               decoration: const InputDecoration(labelText: 'Selected folder'),
               readOnly: true,
             ),
+            if (_browseError case final error?) Text(error),
             if (_checkingGit) ...[
               const SizedBox(height: 12),
               const LinearProgressIndicator(),
@@ -12250,6 +12775,8 @@ class StartCodexSessionDialog extends StatefulWidget {
     this.projectId,
     this.promptDraft,
     this.isRemote = false,
+    this.hostName,
+    this.requiresModel = false,
     super.key,
   });
 
@@ -12263,6 +12790,8 @@ class StartCodexSessionDialog extends StatefulWidget {
   final String? projectId;
   final AgentPromptDraft? promptDraft;
   final bool isRemote;
+  final String? hostName;
+  final bool requiresModel;
 
   @override
   State<StartCodexSessionDialog> createState() =>
@@ -12275,6 +12804,15 @@ class _StartCodexSessionDialogState extends State<StartCodexSessionDialog> {
   bool _expanded = false;
   AgentExecutionSettings get settings =>
       widget.settings ?? agentExecutionSettings;
+  bool get canSubmitModel {
+    if (!widget.requiresModel) return true;
+    if (settings.loadingModels || settings.modelError != null) return false;
+    final selected = settings.model;
+    return settings.models.any(
+      (option) => selected == null ? option.isDefault : option.id == selected,
+    );
+  }
+
   List<Map<String, dynamic>> selectedSkills = [];
 
   @override
@@ -12296,6 +12834,7 @@ class _StartCodexSessionDialogState extends State<StartCodexSessionDialog> {
   }
 
   Future<bool> _submit(String prompt) async {
+    if (!canSubmitModel) return false;
     settings.launchSkills = selectedSkills;
     final accepted =
         await (widget.onSubmit?.call(prompt) ?? Future.value(true));
@@ -12323,7 +12862,13 @@ class _StartCodexSessionDialogState extends State<StartCodexSessionDialog> {
                 children: [
                   Row(
                     children: [
-                      const Expanded(child: Text('Start Codex Session')),
+                      Expanded(
+                        child: Text(
+                          widget.hostName == null
+                              ? 'Start Codex Session'
+                              : 'Start Codex Session on ${widget.hostName}',
+                        ),
+                      ),
                       IconButton(
                         tooltip: _expanded
                             ? 'Collapse prompt (⌘⇧F)'
@@ -12350,29 +12895,34 @@ class _StartCodexSessionDialogState extends State<StartCodexSessionDialog> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        AgentComposer(
-                          key: _composerKey,
-                          initialText: widget.initialPrompt,
-                          draft: _draft,
-                          executionSettings: settings,
-                          runtimeClient: widget.runtimeClient,
-                          projectId: widget.projectId,
-                          loadModels: widget.loadModels,
-                          isRemote: widget.isRemote,
-                          hasSession: false,
-                          isWorking: false,
-                          expanded: _expanded,
-                          onSubmit: _submit,
-                          onStop: () {},
-                          onEnlarge: () =>
-                              setState(() => _expanded = !_expanded),
-                          onEscape: () {
-                            if (_expanded) {
-                              setState(() => _expanded = false);
-                              return;
-                            }
-                            if (!_draft.submitting) Navigator.of(context).pop();
-                          },
+                        ListenableBuilder(
+                          listenable: settings,
+                          builder: (context, _) => AgentComposer(
+                            key: _composerKey,
+                            initialText: widget.initialPrompt,
+                            draft: _draft,
+                            executionSettings: settings,
+                            runtimeClient: widget.runtimeClient,
+                            projectId: widget.projectId,
+                            loadModels: widget.loadModels,
+                            submitEnabled: canSubmitModel,
+                            isRemote: widget.isRemote,
+                            hasSession: false,
+                            isWorking: false,
+                            expanded: _expanded,
+                            onSubmit: _submit,
+                            onStop: () {},
+                            onEnlarge: () =>
+                                setState(() => _expanded = !_expanded),
+                            onEscape: () {
+                              if (_expanded) {
+                                setState(() => _expanded = false);
+                                return;
+                              }
+                              if (!_draft.submitting)
+                                Navigator.of(context).pop();
+                            },
+                          ),
                         ),
                         if (showUnfinishedFeatureControls &&
                             widget.skillsController != null &&

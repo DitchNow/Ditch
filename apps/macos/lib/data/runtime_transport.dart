@@ -96,6 +96,16 @@ class RuntimeTransport {
   // GitHub reads have a runtime deadline of ten minutes, plus bounded cleanup.
   // Keep the socket alive for batches instead of reporting failure before commit.
   static Duration responseTimeout(Object body) {
+    if (body is Map && body['Peer'] is Map) {
+      final peer = body['Peer'] as Map;
+      final mutate = peer['Mutate'];
+      final mutation = mutate is Map ? mutate['mutation'] : null;
+      final setup = mutation is Map ? mutation['ProjectSetup'] : null;
+      if (setup is Map &&
+          {'install_codex', 'install_git'}.contains(setup['action'])) {
+        return const Duration(seconds: 190);
+      }
+    }
     if (body is Map && body.containsKey('InstallRemoteRuntime')) {
       return const Duration(minutes: 5);
     }

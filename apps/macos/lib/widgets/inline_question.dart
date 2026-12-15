@@ -35,7 +35,8 @@ class InlineQuestionCard extends StatelessWidget {
                   answers.join(', '),
                   style: TextStyle(color: context.ditch.mutedText),
                 )
-              else if (interaction.pending)
+              else if (interaction.pending &&
+                  interaction.readOnlyMessage == null)
                 _QuestionInput(
                   key: ValueKey('${interaction.id}:${question.id}'),
                   question: question,
@@ -45,6 +46,8 @@ class InlineQuestionCard extends StatelessWidget {
             const SizedBox(height: 16),
             if (!interaction.pending)
               Text(interaction.resolution ?? 'Expired')
+            else if (interaction.readOnlyMessage case final message?)
+              Text(message)
             else ...[
               FilledButton(
                 onPressed: interaction.actionable && interaction.answersComplete

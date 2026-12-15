@@ -19,6 +19,7 @@ class AgentComposer extends StatefulWidget {
     this.runtimeClient,
     this.projectId,
     this.loadModels,
+    this.submitEnabled = true,
     super.key,
   });
 
@@ -34,6 +35,7 @@ class AgentComposer extends StatefulWidget {
   final bool isWorking;
   final bool canStop;
   final bool enabled;
+  final bool submitEnabled;
   final bool expanded;
 
   /// True only after runtime acceptance; false retains the editable draft.
@@ -198,6 +200,7 @@ class AgentComposerState extends State<AgentComposer> {
 
   Future<void> submit() async {
     if (!widget.enabled ||
+        !widget.submitEnabled ||
         widget.isWorking ||
         widget.canStop ||
         _submittingGeneration == _generation ||
@@ -218,6 +221,7 @@ class AgentComposerState extends State<AgentComposer> {
         identical(editor, _nativeComposerKey.currentState) &&
         identical(draft, widget.draft) &&
         widget.enabled &&
+        widget.submitEnabled &&
         !widget.isWorking &&
         !widget.canStop;
     try {
@@ -338,6 +342,7 @@ class AgentComposerState extends State<AgentComposer> {
     final editable = widget.enabled;
     final canSubmit =
         widget.enabled &&
+        widget.submitEnabled &&
         !widget.isWorking &&
         !widget.canStop &&
         _submittingGeneration != _generation &&
@@ -747,34 +752,36 @@ class _AgentExecutionControlsState extends State<AgentExecutionControls> {
                             }
                           },
                     selectedItemBuilder: compact
-                        ? (context) => const [
-                            Tooltip(
+                        ? (context) => [
+                            const Tooltip(
                               message: 'Ask for approval',
                               child: Text('Ask'),
                             ),
-                            Tooltip(
+                            const Tooltip(
                               message: 'Approve for me',
                               child: Text('Auto'),
                             ),
-                            Tooltip(
-                              message: 'Full Access',
-                              child: Text('Full access'),
-                            ),
+                            if (widget.settings.allowsFullAccess)
+                              const Tooltip(
+                                message: 'Full Access',
+                                child: Text('Full access'),
+                              ),
                           ]
                         : null,
-                    items: const [
-                      DropdownMenuItem(
+                    items: [
+                      const DropdownMenuItem(
                         value: AgentApprovalPreset.ask,
                         child: Text('Ask for approval'),
                       ),
-                      DropdownMenuItem(
+                      const DropdownMenuItem(
                         value: AgentApprovalPreset.approveForMe,
                         child: Text('Approve for me'),
                       ),
-                      DropdownMenuItem(
-                        value: AgentApprovalPreset.fullAccess,
-                        child: Text('Full Access'),
-                      ),
+                      if (widget.settings.allowsFullAccess)
+                        const DropdownMenuItem(
+                          value: AgentApprovalPreset.fullAccess,
+                          child: Text('Full Access'),
+                        ),
                     ],
                   ),
                 ),

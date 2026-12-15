@@ -257,6 +257,17 @@ class ProjectSidebarController extends ValueNotifier<ProjectSidebarState> {
     _persist();
   }
 
+  String? groupForHosted(String key) => value.memberships['hosted:$key'];
+
+  void moveHostedProject(String key, String? groupId) {
+    if (groupId != null && !value.groups.any((group) => group.id == groupId))
+      return;
+    final memberships = Map.of(value.memberships)..remove('hosted:$key');
+    if (groupId != null) memberships['hosted:$key'] = groupId;
+    value = value.copyWith(memberships: memberships);
+    _persist();
+  }
+
   /// Upgrade provisional path keys when the runtime supplies project IDs.
   /// Do not prune absent projects: an offline SSH host can still own them.
   void reconcileProjects(List<DitchProject> projects) {

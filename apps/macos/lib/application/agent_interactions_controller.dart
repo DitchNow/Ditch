@@ -11,6 +11,7 @@ class AgentInteraction extends ChangeNotifier {
     required this.refresh,
     this.answer,
     this.isAvailable,
+    this.readOnlyMessage,
   }) : _request = AgentInteractionRequest.fromJson(request) {
     _scheduleExpiry();
   }
@@ -22,6 +23,7 @@ class AgentInteraction extends ChangeNotifier {
   final Future<void> Function(Map<String, List<String>>)? answer;
   final Future<void> Function() refresh;
   final bool Function()? isAvailable;
+  final String? readOnlyMessage;
   final Map<String, String> _answers = {};
   final Set<String> _customAnswers = {};
   Timer? _expiry;
@@ -44,6 +46,7 @@ class AgentInteraction extends ChangeNotifier {
   bool get actionable =>
       !_disposed &&
       pending &&
+      readOnlyMessage == null &&
       available &&
       !submitting &&
       !uncertain &&

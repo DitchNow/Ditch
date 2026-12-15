@@ -1,3 +1,4 @@
+import '../hosted_projects.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -25,6 +26,12 @@ class ProjectSidebar extends StatefulWidget {
     this.onOpenBoard,
     this.onOpenSkills,
     this.editionNavigation = const [],
+    this.hostedProjects = const [],
+    this.hostedProjectListStatus,
+    this.selectedHostedKey,
+    this.hostSelector,
+    this.onSelectHosted,
+    this.hostedProjectActions,
     this.skillsSelected = false,
     this.boardSelected = false,
     super.key,
@@ -47,6 +54,13 @@ class ProjectSidebar extends StatefulWidget {
   final VoidCallback? onOpenBoard;
   final VoidCallback? onOpenSkills;
   final List<Widget> editionNavigation;
+  final List<HostedProject> hostedProjects;
+  final String? hostedProjectListStatus;
+  final String? selectedHostedKey;
+  final Widget? hostSelector;
+  final ValueChanged<HostedProject>? onSelectHosted;
+  final HostedProjectActions Function(BuildContext, HostedProject)?
+  hostedProjectActions;
   final bool skillsSelected;
   final bool boardSelected;
 
@@ -119,11 +133,11 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
     }
   }
 
-  Future<void> _moveProject(DitchProject project) async {
+  Future<String?> _chooseProjectGroup(String name, String? currentGroup) async {
     final choice = await showDialog<String>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: Text('Move ${project.name}'),
+        title: Text('Move $name'),
         children: [
           for (final group in controller.value.groups)
             SimpleDialogOption(
@@ -133,7 +147,7 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
                   const Icon(Icons.folder_outlined, size: 16),
                   const SizedBox(width: 8),
                   Expanded(child: Text(group.name)),
-                  if (controller.groupFor(project) == group.id)
+                  if (currentGroup == group.id)
                     const Icon(Icons.check, size: 16),
                 ],
               ),
@@ -145,17 +159,30 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
         ],
       ),
     );
-    if (!mounted || choice == null) return;
-    if (choice.isNotEmpty) {
-      controller.moveProject(project, choice);
-    } else {
-      final name = await showDialog<String>(
-        context: context,
-        builder: (_) => const _GroupNameDialog(),
-      );
-      if (!mounted || name == null) return;
-      controller.moveProject(project, controller.createGroup(name));
-    }
+    if (!mounted || choice == null) return null;
+    if (choice.isNotEmpty) return choice;
+    final newName = await showDialog<String>(
+      context: context,
+      builder: (_) => const _GroupNameDialog(),
+    );
+    return !mounted || newName == null ? null : controller.createGroup(newName);
+  }
+
+  Future<void> _moveProject(DitchProject project) async {
+    final group = await _chooseProjectGroup(
+      project.name,
+      controller.groupFor(project),
+    );
+    if (mounted && group != null) controller.moveProject(project, group);
+  }
+
+  Future<void> _moveHostedProject(HostedProject project) async {
+    final group = await _chooseProjectGroup(
+      project.name,
+      controller.groupForHosted(project.key),
+    );
+    if (mounted && group != null)
+      controller.moveHostedProject(project.key, group);
   }
 
   Widget _searchControls() {
@@ -380,16 +407,70 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
     int activeCount(List<DitchProject> projects) => projects
         .where((project) => activeProjectKeys.contains(projectKey(project)))
         .length;
+    final hosted = widget.hostedProjects
+        .where(
+          (p) =>
+              (state.scope == ProjectScope.all ||
+                  (state.scope == ProjectScope.remote) ==
+                      (p.sshHost != null)) &&
+              (!state.activeOnly || p.runningCount > 0) &&
+              (p.name.toLowerCase().contains(
+                    state.query.trim().toLowerCase(),
+                  ) ||
+                  p.hostName.toLowerCase().contains(
+                    state.query.trim().toLowerCase(),
+                  )),
+        )
+        .toList();
+    Widget hostedRow(HostedProject project, {bool indented = false}) {
+      final actions = widget.hostedProjectActions?.call(context, project);
+      return Padding(
+        key: ValueKey('hosted-project-${project.key}'),
+        padding: EdgeInsets.only(left: indented ? 10 : 0, bottom: 4),
+        child: ProjectTile(
+          key: ValueKey(project.key),
+          identity: project.key,
+          name: project.name,
+          path: project.key,
+          hostedOn: project.hostName,
+          selected: project.key == widget.selectedHostedKey,
+          isRemote: project.sshHost != null,
+          sshHostAlias: project.sshHost,
+          runningCount: project.runningCount,
+          remoteStatus: project.available ? 'connected' : 'offline',
+          onTap: () => widget.onSelectHosted?.call(project),
+          onRename: actions?.rename,
+          onCopyPath: actions?.copyPath,
+          onReveal: actions?.reveal,
+          onReconnect: actions?.reconnect,
+          onSetup: actions?.setup,
+          onDelete: null,
+          onMoveToGroup: () => _moveHostedProject(project),
+          onRemoveFromGroup: controller.groupForHosted(project.key) == null
+              ? null
+              : () => controller.moveHostedProject(project.key, null),
+        ),
+      );
+    }
+
     final searching = state.query.trim().isNotEmpty;
     final rows = <Widget>[];
     for (final group in state.groups) {
       final members = matches
           .where((p) => controller.groupFor(p) == group.id)
           .toList();
-      final empty = !widget.projects.any(
-        (p) => controller.groupFor(p) == group.id,
-      );
+      final hostedMembers = hosted
+          .where(
+            (project) => controller.groupForHosted(project.key) == group.id,
+          )
+          .toList();
+      final empty =
+          !widget.projects.any((p) => controller.groupFor(p) == group.id) &&
+          !widget.hostedProjects.any(
+            (p) => controller.groupForHosted(p.key) == group.id,
+          );
       if (members.isEmpty &&
+          hostedMembers.isEmpty &&
           !(empty &&
               !state.activeOnly &&
               (!searching ||
@@ -403,8 +484,10 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
         _ProjectGroupRow(
           key: ValueKey('project-group-${group.id}'),
           group: group,
-          count: members.length,
-          activeProjectCount: activeCount(members),
+          count: members.length + hostedMembers.length,
+          activeProjectCount:
+              activeCount(members) +
+              hostedMembers.where((p) => p.runningCount > 0).length,
           expanded: expanded,
           onToggle: searching ? null : () => controller.toggleGroup(group.id),
           onRename: () => _editGroup(group),
@@ -424,22 +507,29 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
           );
         }
         rows.addAll(members.map((p) => projectRow(p, indented: true)));
+        rows.addAll(hostedMembers.map((p) => hostedRow(p, indented: true)));
       }
     }
     final ungrouped = matches
         .where((p) => controller.groupFor(p) == null)
         .toList();
-    if (state.groups.isEmpty) {
+    final hostedUngrouped = hosted
+        .where((project) => controller.groupForHosted(project.key) == null)
+        .toList();
+
+    if (state.groups.isEmpty && hosted.isEmpty) {
       rows.addAll(ungrouped.map(projectRow));
-    } else if (ungrouped.isNotEmpty) {
+    } else if (ungrouped.isNotEmpty || hostedUngrouped.isNotEmpty) {
       final expanded =
           searching || !state.collapsed.contains(otherProjectsGroup.id);
       rows.add(
         _ProjectGroupRow(
           key: ValueKey('project-group-${otherProjectsGroup.id}'),
           group: otherProjectsGroup,
-          count: ungrouped.length,
-          activeProjectCount: activeCount(ungrouped),
+          count: ungrouped.length + hostedUngrouped.length,
+          activeProjectCount:
+              activeCount(ungrouped) +
+              hostedUngrouped.where((p) => p.runningCount > 0).length,
           expanded: expanded,
           onToggle: searching
               ? null
@@ -448,6 +538,7 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
       );
       if (expanded) {
         rows.addAll(ungrouped.map((p) => projectRow(p, indented: true)));
+        rows.addAll(hostedUngrouped.map(hostedRow));
       }
     }
 
@@ -463,6 +554,7 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 ...widget.editionNavigation,
+                if (widget.hostSelector != null) widget.hostSelector!,
                 if ((showUnfinishedFeatureControls ||
                         showGitHubBoardControls) &&
                     widget.onOpenBoard != null) ...[
@@ -488,7 +580,7 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
                   children: [
                     Expanded(
                       child: Text(
-                        'Projects (${matches.length})',
+                        'Projects (${matches.length + hosted.length})',
                         key: const Key('project-result-count'),
                         style: Theme.of(context).textTheme.labelSmall?.copyWith(
                           color: context.ditch.mutedText,
@@ -557,13 +649,14 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
                           child: Padding(
                             padding: const EdgeInsets.symmetric(vertical: 12),
                             child: Text(
-                              searching
-                                  ? 'No matching projects'
-                                  : state.activeOnly
-                                  ? 'No projects with active agents'
-                                  : state.scope == ProjectScope.all
-                                  ? 'No projects'
-                                  : 'No ${state.scope.name} projects',
+                              widget.hostedProjectListStatus ??
+                                  (searching
+                                      ? 'No matching projects'
+                                      : state.activeOnly
+                                      ? 'No projects with active agents'
+                                      : state.scope == ProjectScope.all
+                                      ? 'No projects'
+                                      : 'No ${state.scope.name} projects'),
                               key: const Key('project-empty-state'),
                               style: TextStyle(
                                 fontSize: 12,
@@ -854,6 +947,7 @@ class ProjectTile extends StatefulWidget {
     this.isRemote = false,
     this.sshHostAlias,
     this.remoteStatus,
+    this.hostedOn,
     super.key,
   });
 
@@ -865,17 +959,18 @@ class ProjectTile extends StatefulWidget {
   final String path;
   final bool selected;
   final VoidCallback onTap;
-  final VoidCallback onReveal;
-  final VoidCallback onCopyPath;
+  final VoidCallback? onReveal;
+  final VoidCallback? onCopyPath;
   final VoidCallback? onReconnect;
   final VoidCallback? onSetup;
-  final VoidCallback onDelete;
+  final VoidCallback? onDelete;
   final int runningCount;
   final int stoppedCount;
   final bool hasUnreadResult;
   final bool isRemote;
   final String? sshHostAlias;
   final String? remoteStatus;
+  final String? hostedOn;
 
   @override
   State<ProjectTile> createState() => _ProjectTileState();
@@ -1006,20 +1101,12 @@ class _ProjectTileState extends State<ProjectTile> {
     super.dispose();
   }
 
-  Future<void> _showContextMenu(
-    BuildContext context,
-    TapDownDetails details,
-  ) async {
+  Future<void> _showContextMenu(BuildContext context, Offset position) async {
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
     final action = await showMenu<_ProjectMenuAction>(
       context: context,
       position: RelativeRect.fromRect(
-        Rect.fromLTWH(
-          details.globalPosition.dx,
-          details.globalPosition.dy,
-          0,
-          0,
-        ),
+        Rect.fromLTWH(position.dx, position.dy, 0, 0),
         Offset.zero & overlay.size,
       ),
       items: [
@@ -1028,9 +1115,10 @@ class _ProjectTileState extends State<ProjectTile> {
           enabled: widget.onRename != null && !_saving,
           child: const Text('Rename'),
         ),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: _ProjectMenuAction.copyPath,
-          child: Text('Copy Project Path'),
+          enabled: widget.onCopyPath != null,
+          child: const Text('Copy Project Path'),
         ),
         if (widget.onSetup != null)
           const PopupMenuItem(
@@ -1053,9 +1141,10 @@ class _ProjectTileState extends State<ProjectTile> {
             child: Text('Remove from Group'),
           ),
         const PopupMenuDivider(),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: _ProjectMenuAction.delete,
-          child: Text('Delete'),
+          enabled: widget.onDelete != null,
+          child: const Text('Delete'),
         ),
       ],
     );
@@ -1068,13 +1157,13 @@ class _ProjectTileState extends State<ProjectTile> {
       case _ProjectMenuAction.removeFromGroup:
         widget.onRemoveFromGroup?.call();
       case _ProjectMenuAction.copyPath:
-        widget.onCopyPath();
+        widget.onCopyPath?.call();
       case _ProjectMenuAction.setup:
         widget.onSetup?.call();
       case _ProjectMenuAction.reconnect:
         widget.onReconnect?.call();
       case _ProjectMenuAction.delete:
-        widget.onDelete();
+        widget.onDelete?.call();
       case null:
         break;
     }
@@ -1091,7 +1180,8 @@ class _ProjectTileState extends State<ProjectTile> {
           key: ValueKey('project-tile-${widget.identity ?? widget.path}'),
           borderRadius: BorderRadius.circular(tokens.radiusSmall),
           onTap: _editing ? null : widget.onTap,
-          onSecondaryTapDown: (details) => _showContextMenu(context, details),
+          onSecondaryTapDown: (details) =>
+              _showContextMenu(context, details.globalPosition),
           child: DecoratedBox(
             decoration: BoxDecoration(
               color: widget.selected ? tokens.selection : Colors.transparent,
@@ -1166,7 +1256,16 @@ class _ProjectTileState extends State<ProjectTile> {
                               ),
                             ),
                           ),
-                        if (widget.isRemote) ...[
+                        if (widget.hostedOn case final host?)
+                          Text(
+                            widget.sshHostAlias == null
+                                ? host
+                                : '$host → ${widget.sshHostAlias}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          )
+                        else if (widget.isRemote) ...[
                           const SizedBox(height: 3),
                           const RemoteProjectTag(),
                           const SizedBox(height: 3),
@@ -1200,7 +1299,24 @@ class _ProjectTileState extends State<ProjectTile> {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  if (widget.isRemote)
+                  if (widget.hostedOn != null)
+                    Builder(
+                      builder: (buttonContext) => IconButton(
+                        key: ValueKey('project-actions-${widget.identity}'),
+                        tooltip: 'Project actions',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.more_horiz, size: 18),
+                        onPressed: () {
+                          final bounds =
+                              buttonContext.findRenderObject() as RenderBox;
+                          _showContextMenu(
+                            context,
+                            bounds.localToGlobal(Offset(0, bounds.size.height)),
+                          );
+                        },
+                      ),
+                    )
+                  else if (widget.isRemote)
                     IconButton(
                       key: ValueKey('reconnect-project-${widget.path}'),
                       onPressed: widget.onReconnect,

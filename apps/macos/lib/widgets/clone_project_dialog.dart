@@ -4,8 +4,22 @@ import '../application/project_clone_controller.dart';
 import '../data/project_clone_models.dart';
 
 class CloneProjectDialog extends StatefulWidget {
-  const CloneProjectDialog({required this.client, super.key});
+  const CloneProjectDialog({required this.client, super.key})
+    : targetName = null,
+      chooseDirectory = null;
+
+  /// The caller supplies both a scoped client and a picker for the same target.
+  /// Cancellation or failure of that picker never opens the local native picker.
+  const CloneProjectDialog.forTarget({
+    required this.client,
+    required String this.targetName,
+    required Future<String?> Function(BuildContext) this.chooseDirectory,
+    super.key,
+  });
+
   final ProjectCloneClient client;
+  final String? targetName;
+  final Future<String?> Function(BuildContext)? chooseDirectory;
 
   @override
   State<CloneProjectDialog> createState() => _CloneProjectDialogState();
@@ -18,6 +32,8 @@ class _CloneProjectDialogState extends State<CloneProjectDialog> {
   final _folder = TextEditingController();
   final _name = TextEditingController();
   late final ProjectCloneController _clone;
+  late final String? _targetName;
+  late final Future<String?> Function(BuildContext) _chooseDirectory;
   bool _folderEdited = false;
   bool _nameEdited = false;
   bool _returned = false;
@@ -27,8 +43,20 @@ class _CloneProjectDialogState extends State<CloneProjectDialog> {
   @override
   void initState() {
     super.initState();
-    _clone = ProjectCloneController(widget.client)..addListener(_changed);
+    // Pin the destination for this dialog's lifetime, just like its client.
+    // Parent navigation/rebuilds must not switch a pending picker or clone.
+    _targetName = widget.targetName;
+    _chooseDirectory = widget.chooseDirectory ?? _chooseLocalDirectory;
+    _clone = ProjectCloneController(
+      widget.client,
+      pollInterval: _targetName == null
+          ? const Duration(milliseconds: 500)
+          : const Duration(seconds: 2),
+    )..addListener(_changed);
   }
+
+  static Future<String?> _chooseLocalDirectory(BuildContext context) =>
+      _picker.invokeMethod<String>('chooseDirectory');
 
   void _changed() {
     if (!mounted || _returned) return;
@@ -51,15 +79,16 @@ class _CloneProjectDialogState extends State<CloneProjectDialog> {
       _pickerError = null;
     });
     try {
-      final path = await _picker.invokeMethod<String>('chooseDirectory');
+      final path = await _chooseDirectory(context);
       if (mounted && path != null && path.isNotEmpty) {
         setState(() => _parent.text = path);
       }
     } on Object {
       if (mounted) {
         setState(
-          () => _pickerError =
-              'Could not open the folder picker. Enter a parent folder path below.',
+          () => _pickerError = _targetName == null
+              ? 'Could not open the folder picker. Enter a parent folder path below.'
+              : 'Could not browse folders on $_targetName. Check its connection or enter a parent folder path below.',
         );
       }
     } finally {
@@ -98,8 +127,10 @@ class _CloneProjectDialogState extends State<CloneProjectDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Clone onto this Mac using your existing Git credentials or SSH agent.',
+                Text(
+                  _targetName == null
+                      ? 'Clone onto this Mac using your existing Git credentials or SSH agent.'
+                      : 'Clone onto $_targetName using that Mac\'s existing Git credentials or SSH agent.',
                 ),
                 const SizedBox(height: 12),
                 TextField(

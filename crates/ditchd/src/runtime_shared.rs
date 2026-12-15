@@ -763,7 +763,7 @@ impl RuntimeState {
             }
             self.attention_subscribers = live;
         }
-        edition::after_broadcast(self);
+        edition::after_broadcast(self, &envelope.body.event);
     }
 
     fn persist_agent(&mut self, agent_id: AgentId) {
@@ -2548,28 +2548,14 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                 .and_then(|backend| backend.activate_commercial_device(&installation))
             {
                 Ok(entitlement) => {
-                    edition::accept_commercial_entitlement(Arc::clone(&state), entitlement.clone());
-                    ServerResponse::CommercialEntitlement(entitlement)
+                    apply_commercial_activation(state, entitlement)
                 }
                 Err(error) => commercial_activation_error(error),
             }
         }
         ClientRequest::RedeemCommercialLicense { mut license_key } => {
-            let installation = state
-                .lock()
-                .expect("runtime state lock should not be poisoned")
-                .installation_identity
-                .clone();
             let secret = LicenseKey::new(std::mem::take(&mut license_key));
-            let response = HttpUpgradeBackend::official()
-                .and_then(|backend| backend.redeem(&installation, &secret));
-            // The deserialized protocol buffer is cleared before returning;
-            // LicenseKey clears the owned replacement on drop.
-            license_key.clear();
-            match response {
-                Ok(entitlement) => ServerResponse::CommercialEntitlement(entitlement),
-                Err(error) => commercial_service_error("commercial_redemption_failed", error),
-            }
+            activate_commercial_license(state, &secret)
         }
         ClientRequest::CommercialBillingManagement => {
             let installation = state
@@ -5721,6 +5707,8 @@ fn write_project_file(
         Ok(_) => return protocol_error("not_a_file", "path is not a file"),
         Err(response) => return response,
     };
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _write = WRITES.lock().unwrap();
     let original = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => return protocol_error("file_read_failed", error.to_string()),
@@ -6179,6 +6167,106 @@ fn commercial_activation_error(error: UpgradeError) -> ServerResponse {
         }
         error => protocol_error("commercial_activation_failed", error.to_string()),
     }
+}
+
+fn apply_commercial_activation(
+    state: Arc<Mutex<RuntimeState>>,
+    entitlement: ditch_upgrade::EntitlementSummary,
+) -> ServerResponse {
+    match edition::accept_commercial_entitlement(state, entitlement.clone()) {
+        Ok(()) => ServerResponse::CommercialEntitlement(entitlement),
+        Err(_) => protocol_error("commercial_activation_sync_pending",
+            "Relay saved the activation. Reopen License & Plans to synchronize this Mac."),
+    }
+}
+
+fn activate_commercial_license(
+    state: Arc<Mutex<RuntimeState>>,
+    key: &LicenseKey,
+) -> ServerResponse {
+    // License submissions are serialized independently of normal runtime work.
+    static ACTIVATION: Mutex<()> = Mutex::new(());
+    let Ok(_activation) = ACTIVATION.try_lock() else {
+        return protocol_error("commercial_activation_pending", "License activation is already in progress.");
+    };
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Pending {
+        operation: Uuid,
+        installation: Uuid,
+        generation: u64,
+    }
+    const SETTING: &str = "commercial_pending_license_activation";
+    let (identity, saved) = {
+        let runtime = state.lock().unwrap();
+        if runtime.remote_runtime {
+            return protocol_error("wrong_execution_target", "Activate Commercial on the Mac.");
+        }
+        let Ok(saved) = runtime.store.setting(SETTING) else {
+            return protocol_error("commercial_activation_failed", "Could not read the pending activation.");
+        };
+        (runtime.installation_identity.clone(), saved)
+    };
+    let backend = match HttpUpgradeBackend::official() {
+        Ok(backend) => backend,
+        Err(error) => return commercial_activation_error(error),
+    };
+    let pending = if let Some(saved) = saved.filter(|saved| !saved.is_empty()) {
+        let Ok(pending) = serde_json::from_str::<Pending>(&saved) else {
+            return protocol_error("commercial_activation_failed", "The pending activation could not be read.");
+        };
+        if pending.installation != identity.installation_id() {
+            return protocol_error("commercial_activation_failed", "The pending activation belongs to another installation.");
+        }
+        match backend.license_operation(&identity, pending.operation) {
+            Ok(entitlement) => return finish_commercial_license(state, entitlement, SETTING),
+            Err(UpgradeError::Relay { code, .. }) if code == "operation_unknown" => pending,
+            Err(error) => return commercial_activation_error(error),
+        }
+    } else {
+        let installation = match backend.commercial_installation(&identity) {
+            Ok(current) => current,
+            Err(error) => return commercial_activation_error(error),
+        };
+        let pending = Pending {
+            operation: Uuid::new_v4(),
+            installation: identity.installation_id(),
+            generation: installation.authority_generation,
+        };
+        let saved = serde_json::to_string(&pending).expect("pending activation serializes");
+        if state.lock().unwrap().store.set_setting(SETTING, &saved).is_err() {
+            return protocol_error("commercial_activation_failed", "Could not save the pending activation.");
+        }
+        pending
+    };
+    match backend.activate_license(&identity, pending.operation, pending.generation, key) {
+        Ok(entitlement) => finish_commercial_license(state, entitlement, SETTING),
+        Err(error) => {
+            if matches!(&error, UpgradeError::Network(_) | UpgradeError::InvalidResponse(_))
+                && let Ok(entitlement) = backend.license_operation(&identity, pending.operation)
+            {
+                return finish_commercial_license(state, entitlement, SETTING);
+            }
+            if matches!(&error, UpgradeError::Relay { code, .. }
+                if matches!(code.as_str(), "license_invalid" | "commercial_required" | "owner_conflict" |
+                    "mac_slot_unavailable" | "authority_changed"))
+            {
+                let _ = state.lock().unwrap().store.set_setting(SETTING, "");
+            }
+            commercial_activation_error(error)
+        }
+    }
+}
+
+fn finish_commercial_license(
+    state: Arc<Mutex<RuntimeState>>,
+    entitlement: ditch_upgrade::EntitlementSummary,
+    setting: &str,
+) -> ServerResponse {
+    let response = apply_commercial_activation(Arc::clone(&state), entitlement);
+    if matches!(&response, ServerResponse::CommercialEntitlement(_)) {
+        let _ = state.lock().unwrap().store.set_setting(setting, "");
+    }
+    response
 }
 
 fn commercial_service_error(default_code: &'static str, error: UpgradeError) -> ServerResponse {

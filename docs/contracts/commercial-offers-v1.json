@@ -19,8 +19,8 @@
       "eligible": true,
       "ineligible_reason": null,
       "entitlement": {
-        "mac_slots": 1,
-        "iphone_slots": 1,
+        "mac_slots": 2,
+        "iphone_slots": 2,
         "ssh_hosts_unlimited": true
       }
     },
@@ -44,8 +44,8 @@
       "eligible": true,
       "ineligible_reason": null,
       "entitlement": {
-        "mac_slots": 1,
-        "iphone_slots": 1,
+        "mac_slots": 2,
+        "iphone_slots": 2,
         "ssh_hosts_unlimited": true
       }
     },

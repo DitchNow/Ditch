@@ -234,7 +234,7 @@ impl RemoteConnectionManager {
         }
     }
 
-    fn password_for(&self, resolved: &ResolvedSshHost) -> Option<Vec<u8>> {
+    pub(crate) fn password_for(&self, resolved: &ResolvedSshHost) -> Option<Vec<u8>> {
         self.session_passwords
             .lock()
             .unwrap()

@@ -44,6 +44,8 @@ class InlineApprovalCard extends StatelessWidget {
               const SizedBox(height: 12),
               if (approval.resolution != null || approval.expired)
                 Text(approval.resolution ?? 'Expired')
+              else if (approval.readOnlyMessage case final message?)
+                Text(message)
               else ...[
                 Wrap(
                   spacing: 8,
