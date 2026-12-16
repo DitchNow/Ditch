@@ -10,7 +10,7 @@ use ditch_ssh::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -88,8 +88,12 @@ pub struct RemoteConnectionManager {
     #[cfg(test)]
     pub test_rpc: Option<TestRpc>,
     bridges: Arc<Mutex<HashMap<String, Arc<Mutex<Bridge>>>>>,
+    interactive_bridges: Arc<Mutex<HashMap<String, Arc<Mutex<Bridge>>>>>,
+    interactive_queues: Arc<Mutex<HashMap<String, Arc<Mutex<InteractiveQueue>>>>>,
+
     session_passwords: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     event_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    event_readiness: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     event_cursors: Arc<Mutex<HashMap<String, (Uuid, u64)>>>,
     maintenance_hosts: Arc<Mutex<HashSet<String>>>,
     updates: Arc<Mutex<HashMap<String, RequestedUpdate>>>,
@@ -112,17 +116,92 @@ impl Drop for RemoteMaintenanceGuard {
     }
 }
 
+#[derive(Default)]
+struct InteractiveQueue {
+    waiting: VecDeque<(Uuid, String)>,
+    active: bool,
+    cancelled: bool,
+    last_terminal: Option<String>,
+    last_wait_diagnostic: Option<Instant>,
+}
+
+struct InteractivePermit(Arc<Mutex<InteractiveQueue>>, String);
+impl Drop for InteractivePermit {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock().unwrap();
+        queue.active = false;
+        queue.last_terminal = Some(self.1.clone());
+    }
+}
+
+fn admit_interactive(queue: Arc<Mutex<InteractiveQueue>>, terminal: String, deadline: Instant) -> Result<InteractivePermit, SshError> {
+    let ticket = Uuid::new_v4();
+    let queued_at = Instant::now();
+    {
+        let mut locked = queue.lock().unwrap();
+        if locked.waiting.len() >= 32 {
+            return Err(SshError::Failed("Terminal request queue is full; input was not sent".into()));
+        }
+        locked.waiting.push_back((ticket, terminal.clone()));
+    }
+    loop {
+        {
+            let mut locked = queue.lock().unwrap();
+            if locked.cancelled || Instant::now() >= deadline {
+                locked.waiting.retain(|(id, _)| *id != ticket);
+                log_interactive_wait(&mut locked, &terminal, queued_at, "not_dispatched");
+                return Err(SshError::Timeout);
+            }
+            // Round-robin across terminals, FIFO within each terminal.
+            let next = locked.waiting.iter().position(|(_, key)| Some(key) != locked.last_terminal.as_ref()).unwrap_or(0);
+            if !locked.active && locked.waiting.get(next).is_some_and(|(id, _)| *id == ticket) {
+                locked.waiting.remove(next);
+                locked.active = true;
+                log_interactive_wait(&mut locked, &terminal, queued_at, "admitted");
+                drop(locked);
+                return Ok(InteractivePermit(queue, terminal));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn log_interactive_wait(queue: &mut InteractiveQueue, terminal: &str, queued_at: Instant, outcome: &str) {
+    if queued_at.elapsed() < Duration::from_millis(100)
+        || queue.last_wait_diagnostic.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    queue.last_wait_diagnostic = Some(Instant::now());
+    eprintln!("terminal_bridge_queue terminal={terminal} pending={} wait_ms={} outcome={outcome}",
+        queue.waiting.len(), queued_at.elapsed().as_millis());
+}
+
+fn terminal_request_key(request: &ClientRequest) -> Option<String> {
+    match request {
+        ClientRequest::WriteProjectTerminal { terminal_id, .. }
+        | ClientRequest::ResizeProjectTerminal { terminal_id, .. }
+        | ClientRequest::CloseProjectTerminal { terminal_id }
+        | ClientRequest::ResumeProjectTerminalInput { terminal_id } => Some(terminal_id.to_string()),
+        ClientRequest::OpenProjectTerminal { project_id, .. }
+        | ClientRequest::GetProjectTerminalStatus { project_id } => Some(format!("{project_id:?}")),
+        _ => None,
+    }
+}
+
 struct Bridge {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
     buffered: Vec<u8>,
     verified: bool,
-    _askpass: AskpassGuard,
+    clock_offset_ms: i64,
+    _askpass: Option<AskpassGuard>,
 }
 
 #[derive(Deserialize)]
 struct RemoteSequencedEvent {
+    #[serde(default)]
+    subscription_reset: Option<bool>,
     #[serde(default)]
     epoch: Uuid,
     sequence: u64,
@@ -155,7 +234,7 @@ impl RemoteConnectionManager {
         }
     }
 
-    fn password_for(&self, resolved: &ResolvedSshHost) -> Option<Vec<u8>> {
+    pub(crate) fn password_for(&self, resolved: &ResolvedSshHost) -> Option<Vec<u8>> {
         self.session_passwords
             .lock()
             .unwrap()
@@ -164,8 +243,9 @@ impl RemoteConnectionManager {
             .or_else(|| load_password(&resolved.credential_id()).ok().flatten())
     }
 
-    fn bridge(&self, alias: &str) -> Result<Arc<Mutex<Bridge>>, SshError> {
-        if let Some(value) = self.bridges.lock().unwrap().get(alias).cloned() {
+    fn bridge(&self, alias: &str, interactive: bool) -> Result<Arc<Mutex<Bridge>>, SshError> {
+        let bridges = if interactive { &self.interactive_bridges } else { &self.bridges };
+        if let Some(value) = bridges.lock().unwrap().get(alias).cloned() {
             return Ok(value);
         }
         let resolved = resolve_host(alias)?;
@@ -205,10 +285,10 @@ impl RemoteConnectionManager {
             stdout,
             buffered: Vec::new(),
             verified: false,
-            _askpass: guard,
+            clock_offset_ms: 0,
+            _askpass: Some(guard),
         }));
-        let value = self
-            .bridges
+        let value = bridges
             .lock()
             .unwrap()
             .entry(alias.to_owned())
@@ -220,9 +300,12 @@ impl RemoteConnectionManager {
 
     pub fn request(&self, alias: &str, request: ClientRequest) -> Result<ServerResponse, SshError> {
         let needs_ollama = request_needs_ollama(&request);
+        let terminal_key = terminal_request_key(&request);
+        let interactive = terminal_key.is_some();
         let read_only = matches!(
             request,
             ClientRequest::Health
+                | ClientRequest::GetProjectTerminalStatus { .. }
                 | ClientRequest::RuntimeStatus
                 | ClientRequest::Snapshot
                 | ClientRequest::HostIdentityStatus
@@ -271,11 +354,37 @@ impl RemoteConnectionManager {
         if let Some(rpc) = &self.test_rpc {
             return rpc(alias, operation_id, request);
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let entry = self.bridge(alias)?;
+        let budget = match &request {
+            ClientRequest::WriteProjectTerminal { expires_at_ms: Some(until), .. } => {
+                let left = until.saturating_sub(chrono::Utc::now().timestamp_millis());
+                if left <= 0 { return Ok(super::protocol_error("terminal_write_expired", "Input expired before dispatch; it was not sent")); }
+                Duration::from_millis(left as u64).min(Duration::from_secs(5))
+            }
+            _ => Duration::from_secs(if interactive { 5 } else { 30 }),
+        };
+        let deadline = Instant::now() + budget;
+        let _permit = if let Some(key) = terminal_key {
+            let queue = self.interactive_queues.lock().unwrap().entry(alias.to_owned()).or_default().clone();
+            match admit_interactive(queue, key, deadline) {
+                Ok(permit) => Some(permit),
+                Err(_) => return Ok(super::protocol_error("terminal_not_dispatched",
+                    "Terminal input was not sent because the interactive queue is unavailable. Reconnect before typing again.")),
+            }
+        } else { None };
+        let entry = match self.bridge(alias, interactive) {
+            Ok(entry) => entry,
+            Err(_) if interactive => return Ok(super::protocol_error("terminal_not_dispatched",
+                "Terminal input was not sent because its connection could not be opened.")),
+            Err(error) => return Err(error),
+        };
         let mut dispatched = false;
-        let result = (|| {
+        let mut acquired = false;
+        let mut result = (|| {
+            if _permit.as_ref().is_some_and(|permit| permit.0.lock().unwrap().cancelled) {
+                return Err(SshError::Failed("Terminal connection was replaced before dispatch".into()));
+            }
             let mut bridge = loop {
+                if Instant::now() >= deadline { return Err(SshError::Timeout); }
                 match entry.try_lock() {
                     Ok(bridge) => break bridge,
                     Err(std::sync::TryLockError::Poisoned(_)) => {
@@ -285,7 +394,8 @@ impl RemoteConnectionManager {
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             };
-            if (!read_only || needs_ollama || ditch_product::deployment::ENVIRONMENT == "staging")
+            acquired = true;
+            if (!read_only || needs_ollama || interactive || ditch_product::deployment::ENVIRONMENT == "staging")
                 && (!bridge.verified || needs_session_controls || needs_ollama)
             {
                 match bridge.exchange(ClientRequest::RuntimeStatus, deadline, true)? {
@@ -297,6 +407,7 @@ impl RemoteConnectionManager {
                             .capabilities
                             .iter()
                             .any(|c| c == "remote_runtime_protocol_v4")
+                            && (!interactive || status.capabilities.iter().any(|c| c == "project_terminal_io_v1"))
                             && (!needs_ollama
                                 || status
                                     .capabilities
@@ -310,6 +421,8 @@ impl RemoteConnectionManager {
                     {
                         bridge.verified = true
                     }
+                    _ if interactive => return Ok(super::protocol_error("terminal_upgrade_required",
+                        "Upgrade the remote runtime to use reliable terminal input and recovery.")),
                     _ => {
                         return Err(SshError::Failed(
                             "Remote runtime upgrade required before sending commands".into(),
@@ -317,12 +430,17 @@ impl RemoteConnectionManager {
                     }
                 }
             }
+            if Instant::now() >= deadline { return Err(SshError::Timeout); }
             dispatched = true;
-            bridge.exchange_with_id(operation_id, request, deadline, read_only)
+            bridge.exchange_with_id(operation_id, request, deadline, read_only && !interactive)
         })();
-        if result.is_err() {
+        if interactive && result.is_ok() && !self.interactive_bridges.lock().unwrap()
+            .get(alias).is_some_and(|current| Arc::ptr_eq(current, &entry)) {
+            result = Err(SshError::Failed("Terminal connection was replaced; reconnect to reconcile its state".into()));
+        }
+        if result.is_err() && acquired {
             // An expired request must never evict a replacement connection.
-            let mut bridges = self.bridges.lock().unwrap();
+            let mut bridges = if interactive { self.interactive_bridges.lock().unwrap() } else { self.bridges.lock().unwrap() };
             if bridges
                 .get(alias)
                 .is_some_and(|current| Arc::ptr_eq(current, &entry))
@@ -330,7 +448,7 @@ impl RemoteConnectionManager {
                 bridges.remove(alias);
             }
         }
-        if result.is_err() && !read_only && dispatched {
+        if result.is_err() && !interactive && !read_only && dispatched {
             // Only query the receipt after losing an acknowledgement. Retrying
             // the mutation itself could submit the user's prompt twice.
             if let Ok(ServerResponse::OperationOutcome {
@@ -348,7 +466,7 @@ impl RemoteConnectionManager {
                 return Ok(response);
             }
         }
-        if result.is_err() && !read_only && dispatched {
+        if result.is_err() && !interactive && !read_only && dispatched {
             return Ok(super::protocol_error(
                 "operation_outcome_unknown",
                 format!(
@@ -356,7 +474,28 @@ impl RemoteConnectionManager {
                 ),
             ));
         }
+        if result.is_err() && interactive && !dispatched {
+            return Ok(super::protocol_error("terminal_not_dispatched",
+                "The terminal request expired or failed before dispatch; input was not sent."));
+        }
+        if result.is_err() && interactive && dispatched && !read_only {
+            return Ok(super::protocol_error("terminal_delivery_unknown",
+                "Terminal delivery is uncertain. Reconnect and inspect the shell before resuming; input will not be replayed."));
+        }
         result
+    }
+
+    pub fn wait_for_terminal_events(&self, alias: &str) -> bool {
+        #[cfg(test)]
+        if self.test_rpc.is_some() { return true; }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if self.event_readiness.lock().unwrap().get(alias).is_some_and(|ready| ready.load(Ordering::Acquire)) {
+                return true;
+            }
+            if Instant::now() >= deadline { return false; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Opens a dedicated typed event subscription over OpenSSH. This is a
@@ -366,7 +505,7 @@ impl RemoteConnectionManager {
     pub fn stream_events(
         &self,
         alias: &str,
-        mut on_event: impl FnMut(Uuid, u64, ServerEvent),
+        mut on_event: impl FnMut(Uuid, u64, ServerEvent, bool),
     ) -> Result<(), SshError> {
         let resolved = resolve_host(alias)?;
         let mut command = bridge_command(alias)?;
@@ -395,6 +534,8 @@ impl RemoteConnectionManager {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        self.event_readiness.lock().unwrap().insert(alias.to_owned(), ready.clone());
         if let Some(old) = self
             .event_cancellations
             .lock()
@@ -432,6 +573,7 @@ impl RemoteConnectionManager {
             bytes.push(b'\n');
             write_frame(&mut stdin, &bytes, Instant::now() + Duration::from_secs(15))?;
             let mut last = cursor;
+            let mut first_event = true;
             loop {
                 let line = read_frame(
                     &mut stdout,
@@ -444,20 +586,24 @@ impl RemoteConnectionManager {
                         SshError::Failed(format!("invalid remote daemon event: {error}"))
                     })?;
                 let event = envelope.body;
+                ready.store(true, Ordering::Release);
                 if matches!(event.event, ServerEvent::Heartbeat) {
+                    first_event = false;
                     continue;
                 }
                 let snapshot = matches!(event.event, ServerEvent::SnapshotReplaced(_));
-                if !snapshot
-                    && let Some((epoch, sequence)) = last
-                    && (event.epoch != epoch || event.sequence != sequence + 1)
-                {
-                    self.event_cursors.lock().unwrap().remove(alias);
-                    return Err(SshError::Failed(
-                        "Remote event gap; full reconciliation required".into(),
-                    ));
+                let reset = snapshot && event.subscription_reset.unwrap_or(first_event);
+                first_event = false;
+                if !reset && let Some((epoch, sequence)) = last {
+                    if event.epoch == epoch && event.sequence <= sequence { continue; }
+                    if event.epoch != epoch || event.sequence != sequence + 1 {
+                        // Retain the last accepted cursor and try replay first.
+                        return Err(SshError::Failed(
+                            "Remote event discontinuity; replay required".into(),
+                        ));
+                    }
                 }
-                on_event(event.epoch, event.sequence, event.event);
+                on_event(event.epoch, event.sequence, event.event, reset && last.is_some());
                 last = Some((event.epoch, event.sequence));
                 self.event_cursors
                     .lock()
@@ -465,6 +611,13 @@ impl RemoteConnectionManager {
                     .insert(alias.to_owned(), last.unwrap());
             }
         })();
+        ready.store(false, Ordering::Release);
+        {
+            let mut readiness = self.event_readiness.lock().unwrap();
+            if readiness.get(alias).is_some_and(|current| Arc::ptr_eq(current, &ready)) {
+                readiness.remove(alias);
+            }
+        }
         drop(guard);
         let _ = child.kill();
         let _ = child.wait();
@@ -472,7 +625,12 @@ impl RemoteConnectionManager {
     }
 
     pub fn disconnect(&self, alias: &str) {
+        if let Some(ready) = self.event_readiness.lock().unwrap().remove(alias) { ready.store(false, Ordering::Release); }
         self.bridges.lock().unwrap().remove(alias);
+        self.interactive_bridges.lock().unwrap().remove(alias);
+        if let Some(queue) = self.interactive_queues.lock().unwrap().remove(alias) {
+            queue.lock().unwrap().cancelled = true;
+        }
         if let Some(cancel) = self.event_cancellations.lock().unwrap().remove(alias) {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -496,6 +654,11 @@ impl Bridge {
         deadline: Instant,
         legacy_read: bool,
     ) -> Result<ServerResponse, SshError> {
+        if Instant::now() >= deadline { return Err(SshError::Timeout); }
+        let mut request = request;
+        if let ClientRequest::WriteProjectTerminal { expires_at_ms: Some(until), .. } = &mut request {
+            *until = until.saturating_add(self.clock_offset_ms);
+        }
         let mut envelope = Envelope::new(request);
         envelope.id = id;
         let mut bytes =
@@ -520,6 +683,7 @@ impl Bridge {
         {
             return Err(SshError::Failed("SSH response correlation mismatch".into()));
         }
+        self.clock_offset_ms = response.sent_at.timestamp_millis().saturating_sub(chrono::Utc::now().timestamp_millis());
         Ok(response.body)
     }
 }
@@ -688,6 +852,16 @@ pub fn check_setup(
         }
     }
     let values = parse_preflight(&output.stdout);
+    check_setup_from_preflight(connections, alias, values)
+}
+
+// Keep setup evaluation shared with tests so they exercise the resulting
+// connection state and host identity lookup, not just capability predicates.
+fn check_setup_from_preflight(
+    connections: &RemoteConnectionManager,
+    alias: &str,
+    values: HashMap<String, String>,
+) -> Result<RemoteSetupStatus, SshError> {
     let os = values.get("os").cloned().unwrap_or_default();
     let arch = values.get("arch").cloned().unwrap_or_default();
     let supported = matches!(os.as_str(), "Linux" | "Darwin")
@@ -917,18 +1091,23 @@ pub fn check_setup(
                     .capabilities
                     .iter()
                     .any(|c| c == "app_server_sessions_v2")
-                && runtime_identity_matches(&status);
-            daemon_epoch = Some(status.instance_id);
-            if !daemon_ready {
-                runtime_error = Some(if !runtime_identity_matches(&status) {
-                    "Remote runtime environment or edition does not match this app".to_owned()
-                } else {
-                    "Remote runtime lacks required capabilities; use Install / Repair".to_owned()
-                });
+                    && runtime_identity_matches(&status);
+                daemon_ready = oss_capable
+                    && status
+                        .capabilities
+                        .iter()
+                        .any(|c| c == "remote_runtime_protocol_v4");
+                daemon_epoch = Some(status.instance_id);
+                if !daemon_ready {
+                    runtime_error = Some(if !runtime_identity_matches(&status) {
+                        "Remote runtime environment or edition does not match this app".to_owned()
+                    } else {
+                        "Remote runtime lacks required capabilities; use Install / Repair".to_owned()
+                    });
+                }
             }
-          }
-          Err(error) => runtime_error = Some(error.to_string()),
-          _ => runtime_error = Some("Remote runtime returned an unexpected setup response".into()),
+            Err(error) => runtime_error = Some(error.to_string()),
+            _ => runtime_error = Some("Remote runtime returned an unexpected setup response".into()),
         }
         if daemon_ready && let Ok(ServerResponse::HostIdentity(status)) =
             connections.request(alias, ClientRequest::HostIdentityStatus)
@@ -1574,6 +1753,82 @@ pub fn observe(event: &str, alias: &str, detail: Option<&str>) {
 mod tests {
     use super::*;
 
+    fn terminal_fixture_bridge(drop_ack: bool) -> Arc<Mutex<Bridge>> {
+        let script = r#"import json,sys,time
+for line in sys.stdin:
+    request=json.loads(line)
+    if sys.argv[1] == 'drop':
+        time.sleep(0.1)
+        sys.exit(0)
+    print(json.dumps({'protocol_version':1,'id':request['id'],'sent_at':request['sent_at'],'body':'Accepted'}),flush=True)
+"#;
+        let mut child = Command::new("python3").args(["-u", "-c", script, if drop_ack { "drop" } else { "reply" }])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        nonblocking(&stdin).unwrap(); nonblocking(&stdout).unwrap();
+        Arc::new(Mutex::new(Bridge { child, stdin, stdout, buffered: Vec::new(), verified: true, clock_offset_ms: 0, _askpass: None }))
+    }
+
+    fn terminal_fixture_request(lifetime_ms: i64) -> ClientRequest {
+        ClientRequest::WriteProjectTerminal { terminal_id: Uuid::new_v4(), data: vec![65],
+            expires_at_ms: Some(chrono::Utc::now().timestamp_millis() + lifetime_ms) }
+    }
+
+    #[test]
+    fn terminal_interactive_bridge_is_not_blocked_by_background_rpc() {
+        let manager = RemoteConnectionManager::default();
+        let background = terminal_fixture_bridge(false);
+        manager.bridges.lock().unwrap().insert("fixture".into(), background.clone());
+        manager.interactive_bridges.lock().unwrap().insert("fixture".into(), terminal_fixture_bridge(false));
+        let _blocked = background.lock().unwrap();
+        let start = Instant::now();
+        assert!(matches!(manager.request("fixture", terminal_fixture_request(1000)), Ok(ServerResponse::Accepted)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn terminal_expired_waiter_does_not_evict_a_healthy_bridge() {
+        let manager = RemoteConnectionManager::default();
+        let entry = terminal_fixture_bridge(false);
+        manager.interactive_bridges.lock().unwrap().insert("fixture".into(), entry.clone());
+        let _busy = entry.lock().unwrap();
+        assert!(matches!(manager.request("fixture", terminal_fixture_request(30)), Ok(ServerResponse::Error(error)) if error.code == "terminal_not_dispatched"));
+        assert!(Arc::ptr_eq(&manager.interactive_bridges.lock().unwrap()["fixture"], &entry));
+    }
+
+    #[test]
+    fn terminal_lost_ack_does_not_query_agent_receipts_or_evict_replacement() {
+        let manager = RemoteConnectionManager::default();
+        let background = terminal_fixture_bridge(false);
+        manager.bridges.lock().unwrap().insert("fixture".into(), background.clone());
+        let _blocked_receipts = background.lock().unwrap();
+        let old = terminal_fixture_bridge(true);
+        manager.interactive_bridges.lock().unwrap().insert("fixture".into(), old.clone());
+        let cloned = manager.clone();
+        let request = terminal_fixture_request(1000);
+        let task = std::thread::spawn(move || cloned.request("fixture", request));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while old.try_lock().is_ok() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let replacement = terminal_fixture_bridge(false);
+        manager.interactive_bridges.lock().unwrap().insert("fixture".into(), replacement.clone());
+        assert!(matches!(task.join().unwrap(), Ok(ServerResponse::Error(error)) if error.code == "terminal_delivery_unknown"));
+        assert!(Arc::ptr_eq(&manager.interactive_bridges.lock().unwrap()["fixture"], &replacement));
+    }
+
+    #[test]
+    fn terminal_scheduler_bounds_and_cancels_waiters() {
+        let queue = Arc::new(Mutex::new(InteractiveQueue::default()));
+        let _active = admit_interactive(queue.clone(), "first".into(), Instant::now() + Duration::from_secs(1)).unwrap();
+        assert!(admit_interactive(queue.clone(), "second".into(), Instant::now() + Duration::from_millis(10)).is_err());
+        assert!(queue.lock().unwrap().waiting.is_empty());
+        queue.lock().unwrap().cancelled = true;
+        assert!(admit_interactive(queue.clone(), "third".into(), Instant::now() + Duration::from_secs(1)).is_err());
+    }
+
     #[test]
     fn repair_admission_is_shared_across_aliases_and_released_on_error() {
         let connections = RemoteConnectionManager::default();
@@ -1653,6 +1908,148 @@ mod tests {
         assert!(desktop_project_setup_ready(
             true, true, true, true, true, true
         ));
+    }
+
+    fn setup_runtime_fixture() -> ditch_protocol::RuntimeStatus {
+        serde_json::from_value(serde_json::json!({
+            "identity": "fixture", "pid": 1, "socket_path": "fixture",
+            "active_session_count": 0,
+            "edition": super::super::RUNTIME_EDITION,
+            "deployment_environment": ditch_product::deployment::ENVIRONMENT,
+            "instance_id": Uuid::new_v4(),
+            "capabilities": ["remote_runtime_protocol_v4", "app_server_sessions_v2"]
+        })).unwrap()
+    }
+
+    fn evaluate_setup_fixture(
+        reply: ServerResponse,
+        authenticated: bool,
+        identity_available: bool,
+    ) -> (RemoteSetupStatus, Vec<&'static str>, Uuid) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let installation_id = Uuid::new_v4();
+        let connections = RemoteConnectionManager {
+            test_rpc: Some(Arc::new(move |_, _, request| match request {
+                ClientRequest::RuntimeStatus => {
+                    recorded.lock().unwrap().push("runtime");
+                    Ok(reply.clone())
+                }
+                ClientRequest::HostIdentityStatus => {
+                    recorded.lock().unwrap().push("identity");
+                    if !identity_available {
+                        return Err(SshError::Failed("Host identity unavailable".into()));
+                    }
+                    Ok(ServerResponse::HostIdentity(ditch_protocol::HostIdentityStatus {
+                        installation_id,
+                        signing_public_key: "fixture".into(),
+                        key_version: 1,
+                    }))
+                }
+                _ => panic!("Setup must only request runtime status and host identity"),
+            })),
+            ..Default::default()
+        };
+        let values = HashMap::from([
+            ("os".into(), "Linux".into()),
+            ("arch".into(), "x86_64".into()),
+            ("home".into(), "/home/fixture".into()),
+            ("git".into(), "git version fixture".into()),
+            ("codex".into(), "codex-cli fixture".into()),
+            ("codex_auth".into(), if authenticated { "ready" } else { "required" }.into()),
+            ("runtime".into(), serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "build_identifier": local_build(),
+                "deployment_environment": ditch_product::deployment::ENVIRONMENT,
+                "remote_runtime_protocol_version": ditch_protocol::REMOTE_RUNTIME_PROTOCOL_VERSION
+            }).to_string()),
+        ]);
+        let setup = check_setup_from_preflight(&connections, "fixture", values).unwrap();
+        let calls = calls.lock().unwrap().clone();
+        (setup, calls, installation_id)
+    }
+
+    #[test]
+    fn setup_accepts_compatible_runtime_and_reads_host_identity() {
+        let runtime = setup_runtime_fixture();
+        let epoch = runtime.instance_id;
+        let (setup, calls, installation_id) =
+            evaluate_setup_fixture(ServerResponse::RuntimeStatus(runtime), true, true);
+        assert_eq!(calls, ["runtime", "identity"]);
+        assert_eq!(setup.connection_state, "connected");
+        assert!(setup.ready);
+        assert_eq!(setup.remote_machine_id, Some(installation_id));
+        assert_eq!(setup.handshake.daemon_epoch, Some(epoch));
+        assert_eq!(setup.last_error, None);
+        for key in ["runtime", "oss_execution"] {
+            assert_eq!(setup.checks.iter().find(|c| c.key == key).unwrap().state, RemoteCheckState::Ready);
+        }
+    }
+
+    #[test]
+    fn setup_rejects_each_missing_required_runtime_capability() {
+        for missing in ["remote_runtime_protocol_v4", "app_server_sessions_v2"] {
+            let mut runtime = setup_runtime_fixture();
+            runtime.capabilities.retain(|c| c != missing);
+            let (setup, calls, _) =
+                evaluate_setup_fixture(ServerResponse::RuntimeStatus(runtime), true, true);
+            assert_eq!(calls, ["runtime"], "{missing}");
+            assert!(!setup.ready, "{missing}");
+            assert_eq!(setup.connection_state, "setup_required");
+            assert!(setup.remote_machine_id.is_none());
+            assert!(setup.last_error.as_deref().unwrap().contains("lacks required capabilities"));
+            assert_eq!(setup.checks.iter().find(|c| c.key == "runtime").unwrap().state, RemoteCheckState::InstallAvailable);
+        }
+    }
+
+    #[test]
+    fn setup_rejects_runtime_identity_mismatches() {
+        for wrong_environment in [false, true] {
+            let mut runtime = setup_runtime_fixture();
+            if wrong_environment {
+                runtime.deployment_environment = "another-environment".into();
+            } else {
+                runtime.edition = "another-edition".into();
+            }
+            let (setup, calls, _) =
+                evaluate_setup_fixture(ServerResponse::RuntimeStatus(runtime), true, true);
+            assert_eq!(calls, ["runtime"]);
+            assert!(!setup.ready);
+            assert_eq!(setup.connection_state, "setup_required");
+            assert!(setup.last_error.as_deref().unwrap().contains("environment or edition"));
+        }
+    }
+
+    #[test]
+    fn setup_keeps_authentication_separate_from_runtime_readiness() {
+        let (setup, calls, _) = evaluate_setup_fixture(
+            ServerResponse::RuntimeStatus(setup_runtime_fixture()), false, true,
+        );
+        assert_eq!(calls, ["runtime", "identity"]);
+        assert_eq!(setup.connection_state, "connected");
+        assert!(!setup.ready);
+        assert_eq!(setup.last_error, None);
+        assert_eq!(setup.checks.iter().find(|c| c.key == "codex_auth").unwrap().state, RemoteCheckState::AuthenticationRequired);
+        assert_eq!(setup.checks.iter().find(|c| c.key == "oss_execution").unwrap().state, RemoteCheckState::Ready);
+    }
+
+    #[test]
+    fn setup_requires_host_identity_before_project_readiness() {
+        let (setup, calls, _) = evaluate_setup_fixture(
+            ServerResponse::RuntimeStatus(setup_runtime_fixture()), true, false,
+        );
+        assert_eq!(calls, ["runtime", "identity"]);
+        assert!(!setup.ready);
+        assert!(setup.remote_machine_id.is_none());
+    }
+
+    #[test]
+    fn setup_rejects_unexpected_runtime_response() {
+        let (setup, calls, _) = evaluate_setup_fixture(ServerResponse::Accepted, true, true);
+        assert_eq!(calls, ["runtime"]);
+        assert!(!setup.ready);
+        assert_eq!(setup.connection_state, "setup_required");
+        assert!(setup.last_error.as_deref().unwrap().contains("unexpected setup response"));
     }
 
     #[test]

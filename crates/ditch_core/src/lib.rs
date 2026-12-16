@@ -289,6 +289,25 @@ pub struct Task {
     pub review_summary: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnOutcome {
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentTurnTiming {
+    pub turn_id: Uuid,
+    /// The last assistant reply, or the prompt itself if the turn produced no reply.
+    pub footer_message_id: Uuid,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub elapsed_ms: u64,
+    pub outcome: AgentTurnOutcome,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentRun {
     #[serde(default)]
@@ -327,6 +346,9 @@ pub struct AgentRun {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
+    /// Latest result for live subscribers. The transcript store keeps all results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_timing: Option<AgentTurnTiming>,
     #[serde(default)]
     pub exit_code: Option<i32>,
     #[serde(default)]

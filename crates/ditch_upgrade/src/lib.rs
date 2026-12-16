@@ -353,9 +353,43 @@ pub struct EntitlementSummary {
     pub expires_at: Option<DateTime<Utc>>,
     pub mac_slots: u16,
     pub iphone_slots: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<CommercialInstallation>,
     pub billing_management_available: bool,
     pub renewal_available: bool,
     pub current_license: CurrentLicenseSummary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommercialInstallation {
+    pub machine_id: Uuid,
+    pub owner_id: Option<Uuid>,
+    pub machine_state: String,
+    pub machine_key_version: u32,
+    pub authority_generation: u64,
+    pub activation_state: String,
+}
+
+impl CommercialInstallation {
+    pub fn is_active(&self) -> bool {
+        self.owner_id.is_some()
+            && self.machine_state == "active"
+            && self.activation_state == "active"
+    }
+
+    fn validate(&self, identity: &InstallationIdentity) -> Result<(), UpgradeError> {
+        if self.machine_id != identity.installation_id()
+            || self.machine_key_version == 0
+            || !(1..=9_007_199_254_740_991).contains(&self.authority_generation)
+            || !matches!(self.machine_state.as_str(), "unclaimed" | "active")
+            || !matches!(self.activation_state.as_str(), "unallocated" | "active" | "deactivated")
+            || (self.machine_state == "active") != self.owner_id.is_some()
+            || (self.owner_id.is_none() && self.activation_state != "unallocated")
+        {
+            return Err(UpgradeError::InvalidResponse("invalid Commercial installation".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -828,7 +862,16 @@ impl HttpUpgradeBackend {
             nonce,
             principal
         );
-        let mut request = ureq::request(method, self.endpoint(path_and_query)?.as_str())
+        let url = self.endpoint(path_and_query)?;
+        let mut request = if path_and_query == "/v1/commercial/license/activate"
+            || path_and_query.starts_with("/v1/commercial/operations/")
+            || path_and_query == "/v1/commercial/installation"
+        {
+            ureq::AgentBuilder::new().redirects(0)
+                .timeout(std::time::Duration::from_secs(12)).build().request(method, url.as_str())
+        } else {
+            ureq::request(method, url.as_str())
+        }
             .set("X-Ditch-Protocol", "1")
             .set("X-Ditch-Principal-Type", "machine")
             .set("X-Ditch-Principal-Id", &principal.to_string())
@@ -939,6 +982,8 @@ struct RelayEntitlement {
     renewal_available: bool,
     #[serde(default)]
     current_license: Option<CurrentLicenseSummary>,
+    #[serde(default)]
+    installation: Option<CommercialInstallation>,
     capabilities: RelayCapabilities,
 }
 
@@ -1008,6 +1053,7 @@ impl From<RelayEntitlement> for EntitlementSummary {
             expires_at: value.valid_until,
             mac_slots: value.capabilities.remote_control.macs.allowed,
             iphone_slots: value.capabilities.remote_control.ios.allowed,
+            installation: value.installation,
             billing_management_available,
             renewal_available: value.renewal_available,
             current_license,
@@ -1070,6 +1116,9 @@ impl UpgradeBackend for HttpUpgradeBackend {
     ) -> Result<EntitlementSummary, UpgradeError> {
         let response: RelayEntitlement =
             self.signed_json(installation, "GET", "/v1/commercial/entitlement", b"")?;
+        if let Some(current) = &response.installation {
+            current.validate(installation)?;
+        }
         Ok(response.into())
     }
 
@@ -1122,6 +1171,88 @@ fn release_edition_path(edition: Edition) -> &'static str {
 }
 
 impl HttpUpgradeBackend {
+    pub fn commercial_installation(
+        &self,
+        identity: &InstallationIdentity,
+    ) -> Result<CommercialInstallation, UpgradeError> {
+        #[derive(Deserialize)]
+        struct Response {
+            protocol_version: u16,
+            installation: CommercialInstallation,
+            features: std::collections::BTreeMap<String, u16>,
+        }
+        self.register(identity)?;
+        let response: Response =
+            self.signed_json(identity, "GET", "/v1/commercial/installation", b"")?;
+        if response.protocol_version != 1
+            || response.features.get("license_activation") != Some(&1)
+            || response.features.get("operation_receipts") != Some(&1)
+        {
+            return Err(UpgradeError::InvalidResponse("unsupported license activation".into()));
+        }
+        response.installation.validate(identity)?;
+        Ok(response.installation)
+    }
+
+    pub fn activate_license(
+        &self,
+        identity: &InstallationIdentity,
+        operation: Uuid,
+        generation: u64,
+        key: &LicenseKey,
+    ) -> Result<EntitlementSummary, UpgradeError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            protocol_version: u16,
+            operation_id: Uuid,
+            expected_authority_generation: u64,
+            license_key: &'a str,
+        }
+        let body = Zeroizing::new(serde_json::to_vec(&Request {
+            protocol_version: 1,
+            operation_id: operation,
+            expected_authority_generation: generation,
+            license_key: key.expose(),
+        }).map_err(|_| UpgradeError::Rejected)?);
+        self.license_result(identity, operation, "POST", "/v1/commercial/license/activate", &body)
+    }
+
+    pub fn license_operation(
+        &self,
+        identity: &InstallationIdentity,
+        operation: Uuid,
+    ) -> Result<EntitlementSummary, UpgradeError> {
+        self.license_result(identity, operation, "GET",
+            &format!("/v1/commercial/operations/{operation}"), b"")
+    }
+
+    fn license_result(
+        &self,
+        identity: &InstallationIdentity,
+        operation: Uuid,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<EntitlementSummary, UpgradeError> {
+        #[derive(Deserialize)]
+        struct Response {
+            protocol_version: u16,
+            operation_id: Uuid,
+            outcome: String,
+            installation: CommercialInstallation,
+            entitlement: RelayEntitlement,
+        }
+        let response: Response = self.signed_json(identity, method, path, body)?;
+        response.installation.validate(identity)?;
+        if response.protocol_version != 1 || response.operation_id != operation
+            || response.outcome != "activated"
+            || response.entitlement.installation.as_ref() != Some(&response.installation)
+        {
+            return Err(UpgradeError::InvalidResponse("invalid license activation receipt".into()));
+        }
+        Ok(response.entitlement.into())
+    }
+
     pub fn activate_commercial_device(
         &self,
         installation: &InstallationIdentity,
@@ -1135,6 +1266,12 @@ impl HttpUpgradeBackend {
             installation.installation_id()
         );
         let response: ActivationResponse = self.signed_json(installation, "POST", &path, b"")?;
+        if let Some(current) = &response.entitlement.installation {
+            current.validate(installation)?;
+            if !current.is_active() {
+                return Err(UpgradeError::InvalidResponse("Mac activation is not active".into()));
+            }
+        }
         Ok(response.entitlement.into())
     }
 
@@ -1154,9 +1291,6 @@ impl HttpUpgradeBackend {
             #[serde(default)]
             release_id: Option<Uuid>,
             signature_metadata: serde_json::Value,
-        }
-        if edition == Edition::Commercial {
-            self.activate_commercial_device(installation)?;
         }
         let edition_path = release_edition_path(edition);
         let channel = expected_release_channel(DEPLOYMENT_ENVIRONMENT)?;
@@ -1631,11 +1765,10 @@ mod tests {
     }
 
     #[test]
-    fn commercial_update_http_flow_continues_after_activation() {
+    fn commercial_update_discovery_does_not_activate_the_mac() {
         let identity = InstallationIdentity::generate();
         let release = signed_release(&SigningKey::random(&mut OsRng), b"test artifact", 123);
         let (backend, server) = relay_http_fixture(vec![
-            (200, serde_json::from_str(RELAY_ACTIVATION).unwrap()),
             (
                 200,
                 serde_json::json!({
@@ -1645,17 +1778,56 @@ mod tests {
             ),
         ]);
         let result = backend.current_release_for_edition(&identity, Edition::Commercial);
-        // Join before asserting the result so both requests must actually reach the server.
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].contains("/activate"));
-        assert!(requests[1].starts_with("GET /v1/commercial/releases/current?channel="));
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /v1/commercial/releases/current?channel="));
         let received = result.unwrap();
         assert_eq!(received.manifest.release_id, release.manifest.release_id);
         assert_eq!(
             received.update_session.unwrap().bearer,
             release.update_session.unwrap().bearer
         );
+    }
+
+    #[test]
+    fn license_entry_checks_installation_then_activates_without_bootstrapping_an_owner() {
+        let identity = InstallationIdentity::generate();
+        let machine = identity.installation_id();
+        let owner = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let initial = serde_json::json!({
+            "machine_id": machine, "owner_id": null, "machine_state": "unclaimed",
+            "machine_key_version": 1, "authority_generation": 1, "activation_state": "unallocated",
+        });
+        let active = serde_json::json!({
+            "machine_id": machine, "owner_id": owner, "machine_state": "active",
+            "machine_key_version": 1, "authority_generation": 3, "activation_state": "active",
+        });
+        let mut entitlement: serde_json::Value =
+            serde_json::from_str::<serde_json::Value>(RELAY_ACTIVATION).unwrap()["entitlement"].clone();
+        entitlement["installation"] = active.clone();
+        let (backend, server) = relay_http_fixture(vec![
+            (201, serde_json::json!({})),
+            (200, serde_json::json!({
+                "protocol_version": 1, "installation": initial,
+                "features": {"license_activation": 1, "operation_receipts": 1},
+            })),
+            (200, serde_json::json!({
+                "protocol_version": 1, "operation_id": operation, "outcome": "activated",
+                "installation": active, "entitlement": entitlement,
+            })),
+        ]);
+        let current = backend.commercial_installation(&identity).unwrap();
+        assert!(!current.is_active());
+        let summary = backend.activate_license(
+            &identity, operation, current.authority_generation, &LicenseKey::new("fixture-key".into()),
+        ).unwrap();
+        assert!(summary.installation.unwrap().is_active());
+        assert_eq!(server.join().unwrap(), vec![
+            "POST /v1/machines/register HTTP/1.1",
+            "GET /v1/commercial/installation HTTP/1.1",
+            "POST /v1/commercial/license/activate HTTP/1.1",
+        ]);
     }
 
     #[test]
@@ -1732,6 +1904,7 @@ mod tests {
                 expires_at: None,
                 mac_slots: u16::from(active),
                 iphone_slots: u16::from(active),
+                installation: None,
                 billing_management_available: active,
                 renewal_available: !active,
                 current_license: CurrentLicenseSummary {
@@ -1853,6 +2026,10 @@ mod tests {
             "750"
         );
         assert_eq!(catalog.offers[2].entitlement.mac_slots, 2);
+        for offer in &catalog.offers {
+            assert_eq!(offer.entitlement.mac_slots, 2);
+            assert_eq!(offer.entitlement.iphone_slots, 2);
+        }
         assert!(
             catalog
                 .offers

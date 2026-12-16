@@ -20,6 +20,7 @@ class FakeCloneClient implements ProjectCloneClient {
   bool retained = false;
   Object? failure;
   Completer<ProjectCloneStatus>? pendingStart;
+  String? submittedParent;
 
   ProjectCloneStatus get status => ProjectCloneStatus(
     operationId: id,
@@ -44,6 +45,7 @@ class FakeCloneClient implements ProjectCloneClient {
   }) async {
     starts++;
     id = operationId;
+    submittedParent = parent;
     if (failure != null) throw failure!;
     return pendingStart == null ? status : pendingStart!.future;
   }
@@ -306,6 +308,185 @@ void main() {
       expect(find.text('Destination: /projects/custom-folder'), findsOneWidget);
     },
   );
+
+  testWidgets('local clone still uses the native folder picker', (
+    tester,
+  ) async {
+    var nativeCalls = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('the_ditch/project_picker'),
+      (call) async {
+        expect(call.method, 'chooseDirectory');
+        nativeCalls++;
+        return '/local/projects';
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('the_ditch/project_picker'),
+        null,
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: CloneProjectDialog(client: FakeCloneClient())),
+      ),
+    );
+    await tester.tap(find.text('Choose…'));
+    await tester.pumpAndSettle();
+    expect(nativeCalls, 1);
+    expect(
+      tester.widget<TextField>(find.byType(TextField).at(1)).controller!.text,
+      '/local/projects',
+    );
+    expect(
+      find.text(
+        'Clone onto this Mac using your existing Git credentials or SSH agent.',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'target picker success, cancellation and failure never use native picker',
+    (tester) async {
+      var nativeCalls = 0;
+      var targetCalls = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('the_ditch/project_picker'),
+        (call) async {
+          nativeCalls++;
+          return '/wrong/local/folder';
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('the_ditch/project_picker'),
+          null,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CloneProjectDialog.forTarget(
+              client: FakeCloneClient(),
+              targetName: 'Studio Mac',
+              chooseDirectory: (context) async {
+                expect(context.mounted, isTrue);
+                targetCalls++;
+                if (targetCalls == 1) return '/studio/projects';
+                if (targetCalls == 2) return null;
+                throw const SocketException('private connection details');
+              },
+            ),
+          ),
+        ),
+      );
+      for (var attempt = 0; attempt < 3; attempt++) {
+        await tester.tap(find.text('Choose…'));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextField>(find.byType(TextField).at(1))
+              .controller!
+              .text,
+          '/studio/projects',
+        );
+      }
+      expect(targetCalls, 3);
+      expect(nativeCalls, 0);
+      expect(
+        find.textContaining('Could not browse folders on Studio Mac'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('private connection details'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'dialog pins client, picker and label across parent target changes',
+    (tester) async {
+      final original = FakeCloneClient();
+      final replacement = FakeCloneClient();
+      final pendingPicker = Completer<String?>();
+      var replacementPicks = 0;
+      var nativeCalls = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('the_ditch/project_picker'),
+        (call) async {
+          nativeCalls++;
+          return '/wrong/local/folder';
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('the_ditch/project_picker'),
+          null,
+        ),
+      );
+      Widget dialog(bool changed) => MaterialApp(
+        home: Scaffold(
+          body: CloneProjectDialog.forTarget(
+            key: const ValueKey('same-dialog'),
+            client: changed ? replacement : original,
+            targetName: changed ? 'Other Mac' : 'Studio Mac',
+            chooseDirectory: changed
+                ? (context) async {
+                    replacementPicks++;
+                    return '/other/projects';
+                  }
+                : (context) => pendingPicker.future,
+          ),
+        ),
+      );
+      await tester.pumpWidget(dialog(false));
+      await tester.tap(find.text('Choose…'));
+      await tester.pump();
+      await tester.pumpWidget(dialog(true));
+      pendingPicker.complete('/studio/projects');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Clone onto Studio Mac'), findsOneWidget);
+      expect(find.textContaining('Other Mac'), findsNothing);
+      // Subsequent picks and execution must also stay on the original Mac.
+      await tester.tap(find.text('Choose…'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byType(TextField).first,
+        'git@github.com:owner/repo.git',
+      );
+      await tester.tap(find.text('Clone and add'));
+      await tester.pump();
+      expect(original.starts, 1);
+      expect(original.submittedParent, '/studio/projects');
+      expect(replacement.starts, 0);
+      expect(replacementPicks, 0);
+      expect(nativeCalls, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('disposed target picker cannot update a later dialog', (
+    tester,
+  ) async {
+    final pendingPicker = Completer<String?>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CloneProjectDialog.forTarget(
+            client: FakeCloneClient(),
+            targetName: 'Studio Mac',
+            chooseDirectory: (context) => pendingPicker.future,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Choose…'));
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    pendingPicker.complete('/studio/projects');
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'modal shows progress, disables controls, preserves failures and returns once',

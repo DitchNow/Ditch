@@ -17,6 +17,7 @@ fn session_title_live_updates_preserve_manual_rename_and_ignore_stale_or_duplica
             process_group_id: child.id() as i32,
             child: Arc::new(Mutex::new(child)),
             app_server: true,
+            prompt_started: None,
         },
     );
     let (tx, rx) = mpsc::sync_channel(2048);
@@ -172,11 +173,14 @@ pub(super) fn recovery_agent(runtime: &mut RuntimeState) -> AgentId {
         started_at: now,
         updated_at: now,
         finished_at: None,
+        last_turn_timing: None,
         exit_code: None,
         resume_block_reason: None,
     };
     let message = AgentChatMessage {
         agent_id: run.id,
+        id: None,
+        turn_id: None,
         role: AgentChatRole::User,
         text: "original prompt".into(),
         created_at: now,
@@ -205,6 +209,8 @@ fn rejoin_backfills_all_pages_without_launching_or_reprompting() {
     for index in 0..405 {
         runtime.persist_message(&AgentChatMessage {
             agent_id: id,
+            id: None,
+            turn_id: None,
             role: AgentChatRole::Assistant,
             text: format!("message {index}"),
             created_at: Utc::now(),
@@ -224,6 +230,7 @@ fn rejoin_backfills_all_pages_without_launching_or_reprompting() {
             ClientRequest::RejoinAgent {
                 agent_id: id,
                 after_sequence: cursor,
+                pending_turn_ids: vec![],
             },
             state.clone(),
         )
@@ -314,6 +321,179 @@ fn event_replay_is_bounded_and_slow_subscribers_are_disconnected() {
 }
 
 #[test]
+fn terminal_snapshot_poll_does_not_consume_streamed_output() {
+    let mut runtime = test_runtime();
+    let epoch = Uuid::new_v4();
+    runtime.remote_event_cursors.insert("fixture".into(), (epoch, 2));
+    let mut snapshot = runtime.snapshot();
+    snapshot.event_epoch = epoch;
+    snapshot.event_sequence = 10;
+    reconcile_remote_snapshot_locked(&mut runtime, "fixture", &[], epoch, snapshot, 0);
+    assert_eq!(runtime.remote_event_cursors["fixture"], (epoch, 2));
+    assert_eq!(runtime.remote_snapshot_cursors["fixture"], (epoch, 10));
+    let id = Uuid::new_v4();
+    runtime.remote_terminal_hosts.insert(id, "fixture".into());
+    let before = runtime.next_sequence;
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalOutput { terminal_id: id, data: vec![65] });
+    assert_eq!(runtime.next_sequence, before + 1);
+}
+
+#[test]
+fn terminal_remote_snapshots_only_report_loss_for_an_explicit_failed_replay() {
+    let mut runtime = test_runtime();
+    let first = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    runtime.remote_terminal_hosts.insert(first, "first".into());
+    runtime.remote_terminal_hosts.insert(other, "other".into());
+    let state = Arc::new(Mutex::new(runtime));
+    for sequence in 1..=100 {
+        let snapshot = state.lock().unwrap().snapshot();
+        apply_remote_stream_event(&state, "first", epoch, sequence,
+            ServerEvent::SnapshotReplaced(snapshot), false);
+    }
+    {
+        let locked = state.lock().unwrap();
+        assert!(!locked.event_replay.iter().any(|(_, frame)| frame.contains("ProjectTerminalOutputGap")));
+        assert!(locked.event_replay.iter().all(|(_, frame)| {
+            let frame: Value = serde_json::from_str(frame).unwrap();
+            frame["body"]["subscription_reset"] == false
+        }));
+    }
+    let snapshot = state.lock().unwrap().snapshot();
+    apply_remote_stream_event(&state, "first", epoch, 200,
+        ServerEvent::SnapshotReplaced(snapshot), true);
+    let locked = state.lock().unwrap();
+    let gaps = locked.event_replay.iter().filter_map(|(_, frame)| {
+        let frame: Value = serde_json::from_str(frame).unwrap();
+        frame["body"]["event"]["ProjectTerminalOutputGap"]["terminal_id"].as_str().map(str::to_owned)
+    }).collect::<Vec<_>>();
+    assert_eq!(gaps, vec![first.to_string()]);
+    assert_eq!(locked.remote_terminal_hosts[&other], "other");
+}
+
+#[test]
+fn terminal_replay_snapshot_is_not_a_subscription_reset() {
+    let mut runtime = test_runtime();
+    let epoch = runtime.instance_id;
+    runtime.broadcast(ServerEvent::RuntimeStatusChanged(runtime.runtime_status()));
+    runtime.broadcast(ServerEvent::SnapshotReplaced(runtime.snapshot()));
+    let state = Arc::new(Mutex::new(runtime));
+    let (writer, reader) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let cloned = state.clone();
+    let task = thread::spawn(move || subscribe_since(writer, cloned, Some((epoch, 1))));
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let frame: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(frame["body"]["subscription_reset"], false);
+    assert!(frame["body"]["event"]["SnapshotReplaced"].is_object());
+    state.lock().unwrap().subscribers.clear();
+    assert!(task.join().unwrap().is_ok());
+}
+
+#[test]
+fn terminal_attachment_retains_output_and_exit_until_ownership_is_known() {
+    let mut runtime = test_runtime();
+    let terminal = ProjectTerminal { id: Uuid::new_v4(), project_id: ProjectId::new(), shell: "sh".into() };
+    runtime.begin_terminal_attachment("fixture");
+    let before = runtime.next_sequence;
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalOutput { terminal_id: terminal.id, data: vec![65, 66] });
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalExited { terminal_id: terminal.id });
+    assert_eq!(runtime.next_sequence, before);
+    runtime.finish_terminal_attachment("fixture", Some(&terminal));
+    assert_eq!(runtime.next_sequence, before + 2);
+    assert!(!runtime.remote_terminal_hosts.contains_key(&terminal.id));
+    assert!(runtime.remote_terminal_attachments.is_empty());
+}
+
+#[test]
+fn terminal_attachment_flood_is_bounded_and_announces_a_gap() {
+    let mut runtime = test_runtime();
+    let terminal = ProjectTerminal { id: Uuid::new_v4(), project_id: ProjectId::new(), shell: "sh".into() };
+    runtime.begin_terminal_attachment("fixture");
+    for _ in 0..100 {
+        forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalOutput { terminal_id: terminal.id, data: vec![65; 8192] });
+    }
+    assert!(runtime.remote_terminal_attachments["fixture"].bytes <= 256 * 1024);
+    forward_remote_event_locked(&mut runtime, "fixture", ServerEvent::ProjectTerminalExited { terminal_id: terminal.id });
+    runtime.finish_terminal_attachment("fixture", Some(&terminal));
+    assert!(runtime.event_replay.iter().any(|(_, frame)| frame.contains("ProjectTerminalOutputGap")));
+    assert!(!runtime.remote_terminal_hosts.contains_key(&terminal.id));
+    assert!(runtime.event_replay.back().unwrap().1.contains("ProjectTerminalExited"));
+}
+
+#[test]
+fn terminal_status_lookup_never_spawns_a_shell() {
+    let mut runtime = test_runtime();
+    let project = Project::new("Status", &runtime.paths.data_dir);
+    runtime.projects.insert(project.root_key(), project.clone());
+    let state = Arc::new(Mutex::new(runtime));
+    assert!(matches!(project_terminal_status_for_target(state.clone(), project.id),
+        ServerResponse::ProjectTerminalStatus { terminal: None, input_suspended: false, .. }));
+    assert!(state.lock().unwrap().terminals.is_empty());
+}
+
+#[test]
+fn terminal_subscription_announces_readiness_even_with_an_empty_replay() {
+    let runtime = test_runtime();
+    let cursor = (runtime.instance_id, runtime.next_sequence - 1);
+    let state = Arc::new(Mutex::new(runtime));
+    let (writer, reader) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let cloned = state.clone();
+    let task = thread::spawn(move || subscribe_since(writer, cloned, Some(cursor)));
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let envelope: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(envelope["body"]["event"], "Heartbeat");
+    assert_eq!(envelope["body"]["sequence"], cursor.1);
+    state.lock().unwrap().subscribers.clear();
+    assert!(task.join().unwrap().is_ok());
+}
+
+#[test]
+fn terminal_stalled_pty_does_not_block_health_or_close() {
+    let mut runtime = test_runtime();
+    let project = Project::new("Blocked PTY", &runtime.paths.data_dir);
+    let pair = native_pty_system().openpty(terminal_size(80, 24)).unwrap();
+    let fd = pair.master.as_raw_fd().unwrap();
+    let mut termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(fd, &mut termios) }, 0);
+    unsafe { libc::cfmakeraw(&mut termios); }
+    assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) }, 0);
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args(["-c", "exec sleep 30"]);
+    let child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let writer = Arc::new(project_terminal_io::Writer::new(fd).unwrap());
+    let id = Uuid::new_v4();
+    runtime.terminal_by_project.insert(project.id, id);
+    runtime.terminals.insert(id, ProjectTerminalRecord {
+        descriptor: ProjectTerminal { id, project_id: project.id, shell: "sh".into() },
+        master: Arc::new(Mutex::new(pair.master)), writer,
+        output_done: Arc::new(AtomicBool::new(false)), child,
+    });
+    let (tx, rx) = mpsc::sync_channel(10);
+    runtime.subscribers.push(tx);
+    let state = Arc::new(Mutex::new(runtime));
+    let cloned = state.clone();
+    let write = thread::spawn(move || write_project_terminal(cloned, id, vec![65; 65536], None));
+    thread::sleep(Duration::from_millis(30));
+    let start = Instant::now();
+    assert!(matches!(handle_request(ClientRequest::Health, state.clone()), ServerResponse::Health(_)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(matches!(close_project_terminal(state.clone(), id), ServerResponse::Accepted));
+    assert!(matches!(write.join().unwrap(), ServerResponse::Error(_)));
+    assert!(state.lock().unwrap().terminals.is_empty());
+    assert!(state.lock().unwrap().terminal_closing.is_empty());
+    assert_eq!(rx.try_iter().filter(|frame| frame.contains("ProjectTerminalExited")).count(), 1);
+    assert!(matches!(close_project_terminal(state, id), ServerResponse::Accepted));
+}
+
+#[test]
 fn event_subscription_replays_in_order_and_replaces_an_old_epoch() {
     for old_epoch in [false, true] {
         let mut runtime = test_runtime();
@@ -339,6 +519,7 @@ fn event_subscription_replays_in_order_and_replaces_an_old_epoch() {
         let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(frame["body"]["sequence"], 2);
         assert_eq!(frame["body"]["epoch"], epoch.to_string());
+        assert_eq!(frame["body"]["subscription_reset"], old_epoch);
         assert_eq!(
             frame["body"]["event"].get("SnapshotReplaced").is_some(),
             old_epoch
@@ -368,10 +549,15 @@ fn app_server_drains_final_output_before_processing_child_exit() {
             process_group_id: child.lock().unwrap().id() as i32,
             child: child.clone(),
             app_server: true,
+            prompt_started: None,
         },
     );
+    let (events_tx, events_rx) = mpsc::sync_channel(32);
+    runtime.subscribers.push(events_tx);
     let state = Arc::new(Mutex::new(runtime));
     let (tx, rx) = mpsc::channel();
+    tx.send(codex_app_server::Event::AssistantDelta("final ".into())).unwrap();
+    tx.send(codex_app_server::Event::AssistantDelta("answer".into())).unwrap();
     tx.send(codex_app_server::Event::AssistantMessage(
         "final answer".into(),
     ))
@@ -391,12 +577,13 @@ fn app_server_drains_final_output_before_processing_child_exit() {
     let guard = state.lock().unwrap();
     assert!(!guard.children.contains_key(&id));
     assert_eq!(guard.agents[&id].run.state, AgentState::Completed);
-    assert!(
-        guard.agents[&id]
-            .messages
-            .iter()
-            .any(|message| message.text == "final answer")
-    );
+    let answer = guard.agents[&id].messages.last().unwrap();
+    assert_eq!(answer.text, "final answer");
+    let streamed_at: Vec<Value> = events_rx.try_iter().filter_map(|line| {
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        frame.pointer("/body/event/AgentStreamingText/created_at").cloned()
+    }).collect();
+    assert_eq!(streamed_at, vec![serde_json::json!(answer.created_at); 2]);
 }
 
 #[test]
@@ -506,6 +693,9 @@ def read(): return json.loads(sys.stdin.readline())
 def send(v): print(json.dumps(v), flush=True)
 initialize=read(); send({'id':initialize['id'],'result':{}})
 read(); request=read()
+assert request['method']=='experimentalFeature/list'
+send({'id':request['id'],'result':{'data':[{'name':'default_mode_request_user_input','stage':'underDevelopment'}]}})
+request=read()
 with open('requests.jsonl','a') as f: f.write(json.dumps(request)+'\n')
 assert request['method'] in ['thread/start','thread/resume']
 history=[]
@@ -540,9 +730,12 @@ if prompt=='cancel':
     answer=read(); assert answer['result']['decision']=='cancel'
     interrupt=read(); assert interrupt['method']=='turn/interrupt'
     send({'id':interrupt['id'],'result':{}})
-send({'method':'item/agentMessage/delta','params':{'delta':'Progress'}})
-send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'message','text':'Fixture done'}}})
-send({'method':'turn/completed','params':{'turn':{'status':'interrupted' if prompt in ['stop','cancel'] else 'completed'}}})
+if prompt!='fail':
+    send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'progress','text':'Intermediate update'}}})
+    send({'method':'item/agentMessage/delta','params':{'delta':'Progress'}})
+    send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'message','text':'Fixture done'}}})
+status='failed' if prompt=='fail' else 'interrupted' if prompt in ['stop','cancel'] else 'completed'
+send({'method':'turn/completed','params':{'turn':{'status':status}}})
 time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
 "#).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -604,6 +797,7 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
             ClientRequest::RejoinAgent {
                 agent_id: id,
                 after_sequence: 0,
+                pending_turn_ids: vec![],
             },
             state.clone(),
         ) else {
@@ -654,19 +848,28 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
         );
         // Simulate a persisted conversation from before App Server. The next
         // prompt must preserve its thread, identity, title, and transcript.
-        let history_len = {
+        let (history_len, first_timing) = {
             let mut guard = state.lock().unwrap();
             let record = guard.agents.get_mut(&id).unwrap();
+            let timing = record.run.last_turn_timing.clone().unwrap();
+            assert_eq!(timing.outcome, AgentTurnOutcome::Completed);
+            assert!(timing.elapsed_ms >= 200, "duration includes approval waits");
+            let reply = record.messages.last().unwrap();
+            assert_eq!(reply.text, "Fixture done");
+            assert_eq!(reply.id, Some(timing.footer_message_id));
+            assert_eq!(record.messages[0].created_at, timing.started_at);
             record.run.execution_profile.transport = ditch_core::AgentTransport::Legacy;
             record.run.user_title = Some("Saved conversation".into());
             let len = record.messages.len();
             guard.persist_agent(id);
-            len
+            (len, timing)
         };
+        let mut previous_turn = first_timing.turn_id;
         for (prompt, approval, model) in [
             ("automatic", AgentApprovalPreset::ApproveForMe, "model-b"),
             ("stop", AgentApprovalPreset::Ask, "model-b"),
             ("cancel", AgentApprovalPreset::FullAccess, "model-a"),
+            ("fail", AgentApprovalPreset::FullAccess, "model-a"),
         ] {
             assert_eq!(
                 handle_request(
@@ -727,15 +930,42 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
                 guard.agents[&id].run.execution_profile.model.as_deref(),
                 Some(model)
             );
-            assert_eq!(
-                guard.agents[&id].run.state,
-                if prompt == "automatic" {
-                    AgentState::Completed
-                } else {
-                    AgentState::Interrupted
-                }
-            );
+            let (expected_state, outcome) = match prompt {
+                "automatic" => (AgentState::Completed, AgentTurnOutcome::Completed),
+                "fail" => (AgentState::Failed, AgentTurnOutcome::Failed),
+                _ => (AgentState::Interrupted, AgentTurnOutcome::Interrupted),
+            };
+            let record = &guard.agents[&id];
+            assert_eq!(record.run.state, expected_state);
+            let timing = record.run.last_turn_timing.as_ref().unwrap();
+            assert_eq!(timing.outcome, outcome);
+            assert_ne!(timing.turn_id, previous_turn);
+            previous_turn = timing.turn_id;
+            let footer = record.messages.iter().find(|message| {
+                message.id == Some(timing.footer_message_id)
+            }).unwrap();
+            assert_eq!(footer.turn_id, Some(timing.turn_id));
+            assert_eq!(footer.text, if prompt == "fail" { "fail" } else { "Fixture done" });
         }
+        // A reconnect beyond the reply's sequence still recovers its timing,
+        // even after later turns have replaced AgentRun's latest summary.
+        let ServerResponse::AgentRejoined { messages, turn_timings, .. } = handle_request(
+            ClientRequest::RejoinAgent {
+                agent_id: id,
+                after_sequence: 1000,
+                pending_turn_ids: vec![first_timing.turn_id],
+            },
+            state.clone(),
+        ) else {
+            panic!("rejoin failed");
+        };
+        assert!(messages.is_empty());
+        assert_eq!(turn_timings, vec![first_timing.clone()]);
+        let paths = state.lock().unwrap().paths.clone();
+        let history = DitchStore::open(&paths).unwrap()
+            .list_agent_messages(id, None, 100).unwrap();
+        assert_eq!(history.turn_timings.len(), 5);
+        assert_eq!(history.turn_timings[0], first_timing);
         let requests: Vec<Value> = fs::read_to_string(root.join("requests.jsonl"))
             .unwrap()
             .lines()
@@ -745,6 +975,7 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
             ("on-request", "model-a", "workspaceWrite"),
             ("never", "model-b", "workspaceWrite"),
             ("on-request", "model-b", "workspaceWrite"),
+            ("never", "model-a", "dangerFullAccess"),
             ("never", "model-a", "dangerFullAccess"),
         ]
         .into_iter()
@@ -758,5 +989,132 @@ time.sleep(0.3) # Keep the thread writer alive briefly after turn completion.
                 sandbox
             );
         }
+    }
+}
+
+#[test]
+fn local_and_remote_questions_validate_rejoin_and_resume_the_same_turn() {
+    for remote in [false, true] {
+        let mut runtime = test_runtime();
+        runtime.remote_runtime = remote;
+        let root = runtime.paths.data_dir.join("question-workspace");
+        fs::create_dir_all(&root).unwrap();
+        let binary = root.join("fake-codex");
+        fs::write(&binary, r#"#!/usr/bin/python3
+import json,sys,time,pathlib
+if '--version' in sys.argv: print('codex-cli 0.166.0');sys.exit(0)
+def read(): return json.loads(sys.stdin.readline())
+def send(v): print(json.dumps(v),flush=True)
+v=read();send({'id':v['id'],'result':{}})
+read()
+v=read();assert v['method']=='experimentalFeature/list'
+send({'id':v['id'],'result':{'data':[],'nextCursor':'second-page'}})
+v=read();assert v['params']['cursor']=='second-page'
+send({'id':v['id'],'result':{'data':[{'name':'default_mode_request_user_input','stage':'underDevelopment'}]}})
+v=read();assert v['params']['config']['features']['default_mode_request_user_input'] is True
+send({'id':v['id'],'result':{'thread':{'id':'question-thread'}}})
+v=read();send({'id':v['id'],'result':{'turn':{'id':'question-turn'}}})
+send({'method':'turn/started','params':{'turn':{'id':'question-turn'}}})
+send({'id':'native-question','method':'item/tool/requestUserInput','params':{
+ 'threadId':'question-thread','turnId':'question-turn','itemId':'question-item','questions':[
+ {'id':'choice','header':'Result','question':'What happens when you submit?','isOther':True,'options':[
+ {'label':'Error','description':'The form shows an error'},{'label':'No email','description':'Success but no email arrives'},
+ {'label':'Anti-bot','description':'Verification does not complete'}]},
+ {'id':'details','header':'Details','question':'Any details?','options':None}]}})
+answer=read()
+assert answer['id']=='native-question'
+assert answer['result']['answers']=={'choice':{'answers':['No email']},'details':{'answers':['Only on mobile']}}
+pathlib.Path('answer.json').write_text(json.dumps(answer))
+time.sleep(0.3)
+send({'method':'serverRequest/resolved','params':{'threadId':'question-thread','requestId':'native-question'}})
+send({'method':'item/completed','params':{'item':{'type':'agentMessage','id':'done','text':'Continuing with your answer'}}})
+send({'method':'turn/completed','params':{'turn':{'status':'completed'}}})
+time.sleep(0.1)
+"#).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        runtime.codex_binary = Some(binary.to_string_lossy().into_owned());
+        let mut project = Project::new("Questions", &root);
+        project.git_policy = ProjectGitPolicy::AllowOutsideGit;
+        runtime.store.upsert_project(&project).unwrap();
+        runtime.projects.insert(project.root_key(), project.clone());
+        let state = Arc::new(Mutex::new(runtime));
+        let response = handle_request(
+            ClientRequest::StartCodexSession {
+                turn_options: Default::default(),
+                project_id: Some(project.id),
+                project_name: project.name.clone(),
+                project_root: root.to_string_lossy().into(),
+                prompt: "Diagnose the form".into(),
+                mode: CodexLaunchMode::Exec,
+                execution_profile: AgentExecutionProfile::default(),
+            },
+            state.clone(),
+        );
+        let ServerResponse::AgentStarted(run) = response else {
+            panic!("{response:?}");
+        };
+        wait_for_session(&state, |s| s.pending_permissions.len() == 1);
+        let id = *state
+            .lock()
+            .unwrap()
+            .pending_permissions
+            .keys()
+            .next()
+            .unwrap();
+        let was_unconfined = state.lock().unwrap().writer_leases[&run.id].unconfined;
+        assert!(matches!(respond_permission_for_target(state.clone(), id,
+            codex_app_server::PermissionDecision::ApproveOnce), ServerResponse::Error(e) if e.code == "invalid_answers"));
+        assert_eq!(
+            state.lock().unwrap().writer_leases[&run.id].unconfined,
+            was_unconfined
+        );
+        assert!(
+            matches!(answer_agent_questions(state.clone(), id, Default::default()),
+            ServerResponse::Error(e) if e.code == "invalid_answers")
+        );
+        assert!(!state.lock().unwrap().pending_permissions[&id].response_pending);
+        let answers = std::collections::BTreeMap::from([
+            ("choice".into(), vec!["No email".into()]),
+            ("details".into(), vec!["Only on mobile".into()]),
+        ]);
+        assert_eq!(
+            answer_agent_questions(state.clone(), id, answers.clone()),
+            ServerResponse::Accepted
+        );
+        assert_eq!(
+            answer_agent_questions(state.clone(), id, answers),
+            ServerResponse::Accepted
+        );
+        let ServerResponse::AgentRejoined { permissions, .. } = handle_request(
+            ClientRequest::RejoinAgent {
+                agent_id: run.id,
+                after_sequence: 0,
+                pending_turn_ids: vec![],
+            },
+            state.clone(),
+        ) else {
+            panic!("rejoin failed");
+        };
+        assert!(
+            permissions
+                .iter()
+                .any(|p| p.id == id && p.response_pending && p.questions.len() == 2)
+        );
+        wait_for_session(&state, |s| {
+            s.agents[&run.id].run.state == AgentState::Completed
+        });
+        assert!(state.lock().unwrap().pending_permissions.is_empty());
+        assert!(
+            state.lock().unwrap().agents[&run.id]
+                .messages
+                .iter()
+                .any(|m| m.text == "Continuing with your answer")
+        );
+        assert!(
+            matches!(answer_agent_questions(state.clone(), id, Default::default()),
+            ServerResponse::Error(e) if e.code == "permission_not_found")
+        );
+        assert!(root.join("answer.json").exists());
+        wait_for_session(&state, |s| !s.children.contains_key(&run.id));
     }
 }

@@ -20,7 +20,7 @@ pub fn initialize_store(_store: &mut DitchStore) -> io::Result<()> {
 
 pub fn extend_runtime_capabilities(_state: &State, _capabilities: &mut Vec<String>) {}
 
-pub fn after_broadcast(_state: &mut RuntimeState) {}
+pub fn after_broadcast(_state: &mut RuntimeState, _event: &ditch_protocol::ServerEvent) {}
 
 pub fn start(_state: Arc<Mutex<RuntimeState>>) {}
 
@@ -36,7 +36,8 @@ pub fn commercial_entitlement(_state: Arc<Mutex<RuntimeState>>) -> Option<Server
 pub fn accept_commercial_entitlement(
     _state: Arc<Mutex<RuntimeState>>,
     _summary: ditch_upgrade::EntitlementSummary,
-) {
+) -> Result<(), String> {
+    Ok(())
 }
 
 pub fn handle_request(_request: ClientRequest, _state: Arc<Mutex<RuntimeState>>) -> ServerResponse {

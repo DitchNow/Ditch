@@ -98,6 +98,7 @@ fn start_remote_app_server_session_linked(
             return protocol_error("inference_endpoint_mismatch", message);
         }
     }
+    let prompt_started = PromptClock::now();
     let inference_provider = match resolve_ollama_profile(&state, &execution_profile) {
         Ok(p) => p,
         Err(message) => return protocol_error("inference_endpoint_unavailable", message),
@@ -163,6 +164,7 @@ fn start_remote_app_server_session_linked(
         started_at: now,
         updated_at: now,
         finished_at: None,
+        last_turn_timing: None,
         exit_code: None,
         resume_block_reason: None,
     };
@@ -172,6 +174,7 @@ fn start_remote_app_server_session_linked(
         run.provisional_title = previous.run.provisional_title.clone();
         run.naming_failed = previous.run.naming_failed;
         run.user_title = previous.run.user_title.clone();
+        run.last_turn_timing = previous.run.last_turn_timing.clone();
     }
     run.coordinator_group = state.lock().unwrap().agent_coordinator_group(run.id);
     let writer = match WriterGuard::acquire(&state, run.id, &project, &execution_profile) {
@@ -182,11 +185,14 @@ fn start_remote_app_server_session_linked(
         return protocol_error("skill_unavailable", error);
     }
     let extra_roots = selected_skill_roots(&execution_profile.skills);
+    let run_id = Uuid::new_v4();
     let user_message = AgentChatMessage {
         agent_id: run.id,
+        id: Some(run_id),
+        turn_id: Some(run_id),
         role: AgentChatRole::User,
         text: prompt.clone(),
-        created_at: Utc::now(),
+        created_at: prompt_started.utc,
     };
     let Some(binary) = active_codex_binary(&state) else {
         return persist_launch_failure(
@@ -194,6 +200,7 @@ fn start_remote_app_server_session_linked(
             project,
             run,
             user_message,
+            prompt_started,
             "No working Codex CLI installation was found for this project.".to_owned(),
         );
     };
@@ -206,11 +213,10 @@ fn start_remote_app_server_session_linked(
     let (event_tx, event_rx) = mpsc::channel();
     let restricted = edition::restricted_agent(&state.lock().unwrap(), run.id);
     let protected_roots = {let s=state.lock().unwrap();let mut roots=vec![s.paths.data_dir.clone()];if let Some(home)=s.codex_home.clone().or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".codex"))){roots.push(home);}roots};
-    let run_id = uuid::Uuid::new_v4();
     let desktop_setup = match tool_integrations::prepare(&state, run.id, run_id, &execution_profile, turn_options,
         if binding.is_some() || restricted { ditch_core::tool_integrations::InvocationPurpose::Worker } else { ditch_core::tool_integrations::InvocationPurpose::User }) {
         Ok(setup) => setup,
-        Err(reason) => return persist_launch_failure(&state, project, run, user_message,
+        Err(reason) => return persist_launch_failure(&state, project, run, user_message, prompt_started,
             format!("Ditch desktop setup failed: {reason}. No model turn was started.")),
     };
     let desktop = desktop_setup.lease();
@@ -242,6 +248,7 @@ fn start_remote_app_server_session_linked(
                 project,
                 run,
                 user_message,
+                prompt_started,
                 format!("Failed to start Codex App Server: {error}"),
             );
         }
@@ -295,6 +302,7 @@ fn start_remote_app_server_session_linked(
                 process_group_id,
                 child: Arc::clone(&spawned.child),
                 app_server: true,
+                prompt_started: Some(prompt_started),
             },
         );
         state.app_server_turns.insert(run.id, spawned.control);
@@ -417,6 +425,7 @@ fn prompt_app_server_agent_with_options(
         state: state.clone(),
         agent_id,
     };
+    let prompt_started = PromptClock::now();
     let inference_provider = match resolve_ollama_profile(&state, &execution_profile) {
         Ok(p) => p,
         Err(message) => return protocol_error("inference_endpoint_unavailable", message),
@@ -496,9 +505,11 @@ fn prompt_app_server_agent_with_options(
     };
     let user_message = AgentChatMessage {
         agent_id,
+        id: Some(run_id),
+        turn_id: Some(run_id),
         role: AgentChatRole::User,
         text: prompt.clone(),
-        created_at: Utc::now(),
+        created_at: prompt_started.utc,
     };
     let process_group_id = spawned
         .child
@@ -534,6 +545,7 @@ fn prompt_app_server_agent_with_options(
                 process_group_id,
                 child: Arc::clone(&spawned.child),
                 app_server: true,
+                prompt_started: Some(prompt_started),
             },
         );
         state.app_server_turns.insert(agent_id, spawned.control);
@@ -621,6 +633,16 @@ fn attach_remote_app_server_turn(
         }
         tool_integrations::revoke_run(agent_id, run_id);
     });
+}
+
+fn clear_app_server_stream(state: &mut RuntimeState, agent_id: AgentId) -> Option<DateTime<Utc>> {
+    let (_, created_at) = state.app_server_streams.remove(&agent_id)?;
+    state.broadcast(ServerEvent::AgentStreamingText {
+        agent_id,
+        text: String::new(),
+        created_at: None,
+    });
+    Some(created_at)
 }
 
 fn handle_remote_app_server_event(
@@ -713,16 +735,21 @@ fn handle_remote_app_server_event(
             }
         }
         codex_app_server::Event::AssistantDelta(text) => {
+            if text.is_empty() {
+                return false;
+            }
             let mut locked = state.lock().unwrap();
             if !is_current_run(&locked, agent_id, run_id) {
                 return true;
             }
-            let stream = locked.app_server_streams.entry(agent_id).or_default();
+            let (stream, created_at) = locked.app_server_streams.entry(agent_id)
+                .or_insert_with(|| (String::new(), Utc::now()));
             if stream.len() < 65536 {
                 stream.extend(text.chars().take(65536 - stream.len()));
             }
             let text = stream.clone();
-            locked.broadcast(ServerEvent::AgentStreamingText { agent_id, text });
+            let created_at = Some(*created_at);
+            locked.broadcast(ServerEvent::AgentStreamingText { agent_id, text, created_at });
         }
         codex_app_server::Event::ThreadReady(thread_id) => {
             let mut state = state
@@ -749,23 +776,20 @@ fn handle_remote_app_server_event(
             update_agent_action(state, agent_id, &action, Some(run_id));
         }
         codex_app_server::Event::AssistantMessage(text) => {
-            {
+            let created_at = {
                 let mut locked = state.lock().unwrap();
                 if !is_current_run(&locked, agent_id, run_id) {
                     return true;
                 }
-                locked.app_server_streams.remove(&agent_id);
-                locked.broadcast(ServerEvent::AgentStreamingText {
-                    agent_id,
-                    text: String::new(),
-                });
-            }
-            append_message(
+                clear_app_server_stream(&mut locked, agent_id).unwrap_or_else(Utc::now)
+            };
+            append_message_at(
                 state,
                 agent_id,
                 AgentChatRole::Assistant,
                 text,
                 Some(run_id),
+                created_at,
             );
         }
         codex_app_server::Event::ToolMessage(text) => {
@@ -800,7 +824,9 @@ fn handle_remote_app_server_event(
                 project_id: Some(request.project_id),
                 project_name: None,
                 agent_name: None,
-                title: "Agent needs permission".into(),
+                title: if request.action == ditch_core::PermissionActionKind::AnswerQuestion {
+                    "Agent needs your answer"
+                } else { "Agent needs permission" }.into(),
                 body: "Review the pending request to continue this turn.".into(),
                 created_at: request.created_at,
                 read_at: None,
@@ -812,6 +838,7 @@ fn handle_remote_app_server_event(
             state.broadcast(ServerEvent::PermissionRequested(request));
         }
         codex_app_server::Event::TurnCompleted { status, error } => {
+            let finished = PromptClock::now();
             tool_integrations::revoke_run(agent_id, run_id);
             if let Some(error) = error {
                 record_terminal_failure(state, agent_id, error, Some(run_id));
@@ -832,11 +859,7 @@ fn handle_remote_app_server_event(
                     }
                 });
             }
-            state.app_server_streams.remove(&agent_id);
-            state.broadcast(ServerEvent::AgentStreamingText {
-                agent_id,
-                text: String::new(),
-            });
+            clear_app_server_stream(&mut state, agent_id);
             state.app_server_turns.remove(&agent_id);
             clear_agent_permissions(&mut state, agent_id);
             let Some(record) = state.agents.get_mut(&agent_id) else {
@@ -871,8 +894,10 @@ fn handle_remote_app_server_event(
                 }
                 .to_owned(),
             );
-            let run = record.run.clone();
-            state.persist_agent(agent_id);
+            let started = state.children.get_mut(&agent_id)
+                .and_then(|child| child.prompt_started.take());
+            persist_prompt_completion(&mut state, agent_id, Some(run_id), started, finished);
+            let run = state.agents[&agent_id].run.clone();
             state.broadcast(ServerEvent::AgentChanged(run));
             return true;
         }
@@ -880,6 +905,7 @@ fn handle_remote_app_server_event(
             log_codex_diagnostic(state, agent_id, "app-server", &message);
         }
         codex_app_server::Event::Failed(message) => {
+            let finished = PromptClock::now();
             record_terminal_failure(state, agent_id, message, Some(run_id));
             let mut state = state
                 .lock()
@@ -887,198 +913,23 @@ fn handle_remote_app_server_event(
             if !is_current_run(&state, agent_id, run_id) {
                 return true;
             }
-            state.app_server_streams.remove(&agent_id);
-            state.broadcast(ServerEvent::AgentStreamingText {
-                agent_id,
-                text: String::new(),
-            });
+            clear_app_server_stream(&mut state, agent_id);
             state.app_server_turns.remove(&agent_id);
             clear_agent_permissions(&mut state, agent_id);
+            if state.agents.get(&agent_id).is_some_and(|record| record.run.state == AgentState::Failed) {
+                let started = state.children.get_mut(&agent_id)
+                    .and_then(|child| child.prompt_started.take());
+                persist_prompt_completion(&mut state, agent_id, Some(run_id), started, finished);
+                let run = state.agents[&agent_id].run.clone();
+                state.broadcast(ServerEvent::AgentChanged(run));
+            }
             return true;
         }
     }
     false
 }
 
-fn respond_permission_for_target(
-    state: Arc<Mutex<RuntimeState>>,
-    request_id: uuid::Uuid,
-    decision: codex_app_server::PermissionDecision,
-) -> ServerResponse {
-    let remote = {
-        let state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        state
-            .remote_permission_hosts
-            .get(&request_id)
-            .cloned()
-            .map(|alias| (alias, state.remote_connections.clone()))
-    };
-    if let Some((alias, connections)) = remote {
-        let request = match decision {
-            codex_app_server::PermissionDecision::ApproveOnce => {
-                ClientRequest::ApprovePermission { request_id }
-            }
-            codex_app_server::PermissionDecision::ApproveForSession => {
-                ClientRequest::ApprovePermissionForSession { request_id }
-            }
-            codex_app_server::PermissionDecision::Deny => ClientRequest::DenyPermission {
-                request_id,
-                reason: "Denied by user".to_owned(),
-            },
-        };
-        return match connections.request(&alias, request) {
-            Ok(response) => response,
-            Err(error) => protocol_error("remote_unavailable", error.to_string()),
-        };
-    }
-
-    let (agent_id, control, run_id) = {
-        let state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        let Some(agent_id) = state.app_server_permission_agents.get(&request_id).copied() else {
-            return protocol_error("permission_not_found", "approval request expired");
-        };
-        let Some(control) = state.app_server_turns.get(&agent_id).cloned() else {
-            return protocol_error("permission_not_found", "Codex turn is no longer active");
-        };
-        let run_id = state.children.get(&agent_id).map(|child| child.run_id);
-        (agent_id, control, run_id)
-    };
-    if decision != codex_app_server::PermissionDecision::Deny {
-        let mut locked = state.lock().unwrap();
-        let Some(mut lease) = locked.writer_leases.get(&agent_id).cloned() else {
-            return protocol_error("workspace_busy", "Writer reservation is missing");
-        };
-        // Record the expanded scope without excluding independent agents.
-        if !lease.unconfined {
-            lease.unconfined = true;
-            if let Err(error) = locked.store.update_writer_lease(agent_id, &lease) {
-                return protocol_error("writer_store_failed", error.to_string());
-            }
-            locked.writer_leases.insert(agent_id, lease);
-        }
-    }
-    {
-        let mut locked = state.lock().unwrap();
-        let task_id = locked.agents.get(&agent_id).and_then(|r| r.run.task_id);
-        if let Some(task_id) = task_id {
-            if decision == codex_app_server::PermissionDecision::Deny
-                && let Some(control) = locked.acceptance_controls.get(&task_id)
-            {
-                control.cancel.store(true, Ordering::Release);
-                let _ = control.wake.send(());
-            }
-            if let Some(mut task) = locked.tasks.get(&task_id).cloned()
-                && let Some(attempt) = task
-                    .acceptance
-                    .attempts
-                    .last_mut()
-                    .filter(|a| a.result.active())
-            {
-                attempt
-                    .approvals
-                    .push(format!("{:?}: {}", decision, request_id));
-                let _ = acceptance_save(&mut locked, task, "attempt_approval");
-            }
-        }
-    }
-    if let Err(error) = control.respond(request_id, decision) {
-        return protocol_error("permission_response_failed", error.to_string());
-    }
-    if decision == codex_app_server::PermissionDecision::Deny {
-        let _ = control.interrupt();
-    }
-    let mut state = state
-        .lock()
-        .expect("runtime state lock should not be poisoned");
-    if state.children.get(&agent_id).map(|child| child.run_id) != run_id
-        || !state.pending_permissions.contains_key(&request_id)
-    {
-        return ServerResponse::Accepted;
-    }
-    if let Some(request) = state.pending_permissions.get_mut(&request_id) {
-        request.response_pending = true;
-        let request = request.clone();
-        state.broadcast(ServerEvent::PermissionRequested(request));
-    }
-    if let Some(record) = state.agents.get_mut(&agent_id) {
-        record.run.last_visible_action =
-            Some("Response sent; waiting for Codex confirmation".into());
-        record.run.updated_at = Utc::now();
-        let run = record.run.clone();
-        state.persist_agent(agent_id);
-        state.broadcast(ServerEvent::AgentChanged(run));
-    }
-
-    ServerResponse::Accepted
-}
-
-fn resolve_permission_attention(state: &mut RuntimeState, id: uuid::Uuid) {
-    state.attention.retain(|item| item.id != id);
-    let _ = state.store.dismiss_attention(id);
-    state.broadcast(ServerEvent::PermissionResolved { request_id: id });
-    state.broadcast(ServerEvent::AttentionDismissed { attention_id: id });
-}
-
-fn clear_agent_permissions(state: &mut RuntimeState, agent_id: AgentId) {
-    let ids = state
-        .pending_permissions
-        .values()
-        .filter(|request| request.agent_id == Some(agent_id))
-        .map(|request| request.id)
-        .collect::<Vec<_>>();
-    for id in ids {
-        state.app_server_permission_agents.remove(&id);
-        state.pending_permissions.remove(&id);
-        resolve_permission_attention(state, id);
-    }
-}
-
-fn answer_agent_questions(
-    state: Arc<Mutex<RuntimeState>>,
-    request_id: Uuid,
-    answers: std::collections::BTreeMap<String, Vec<String>>,
-) -> ServerResponse {
-    let remote = {
-        let guard = state.lock().unwrap();
-        guard
-            .remote_permission_hosts
-            .get(&request_id)
-            .cloned()
-            .map(|alias| (alias, guard.remote_connections.clone()))
-    };
-    if let Some((alias, connections)) = remote {
-        return connections
-            .request(
-                &alias,
-                ClientRequest::AnswerAgentQuestions {
-                    request_id,
-                    answers,
-                },
-            )
-            .unwrap_or_else(|error| protocol_error("remote_unavailable", error.to_string()));
-    }
-    let mut guard = state.lock().unwrap();
-    let Some(agent_id) = guard.app_server_permission_agents.get(&request_id).copied() else {
-        return protocol_error("permission_not_found", "Question expired");
-    };
-    let Some(control) = guard.app_server_turns.get(&agent_id).cloned() else {
-        return protocol_error("permission_not_found", "Turn ended");
-    };
-    if let Err(error) = control.answer(request_id, answers) {
-        return protocol_error("invalid_answers", error.to_string());
-    }
-    if let Some(request) = guard.pending_permissions.get_mut(&request_id) {
-        request.response_pending = true;
-        let request = request.clone();
-        guard.broadcast(ServerEvent::PermissionRequested(request));
-    }
-
-    ServerResponse::Accepted
-}
+include!("agent_interaction_runtime.rs");
 
 fn start_remote_app_server_session(
     state: Arc<Mutex<RuntimeState>>,

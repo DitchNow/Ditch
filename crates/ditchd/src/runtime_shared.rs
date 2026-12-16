@@ -2,7 +2,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use ditch_core::{
     AgentApprovalPreset, AgentExecutionProfile, AgentId, AgentProvider, AgentResumeBlockReason,
-    AgentRun, AgentState, AppPaths, AttentionKind, CodexLaunchMode, Project,
+    AgentRun, AgentState, AgentTurnOutcome, AgentTurnTiming, AppPaths, AttentionKind,
+    CodexLaunchMode, Project,
     ProjectExecutionTarget, ProjectGitPolicy, ProjectId,
 };
 #[cfg(target_os = "macos")]
@@ -44,6 +45,7 @@ use uuid::Uuid;
 
 const RUNTIME_IDENTITY: &str = "The Ditch Runtime";
 include!("remote_maintenance.rs");
+include!("project_terminal_io.rs");
 const RUNTIME_EDITION: &str = edition::RUNTIME_EDITION;
 const CODEX_BINARY_SETTING: &str = "codex_binary";
 const STOP_INTERRUPT_GRACE: Duration = Duration::from_millis(1500);
@@ -261,7 +263,7 @@ struct RuntimeState {
     agents: HashMap<AgentId, AgentRecord>,
     releases: HashMap<uuid::Uuid, ditch_core::ProjectRelease>,
     tasks: HashMap<TaskId, Task>,
-    app_server_streams: HashMap<AgentId, String>,
+    app_server_streams: HashMap<AgentId, (String, DateTime<Utc>)>,
     acceptance_controls:HashMap<TaskId,AcceptanceControl>,
     acceptance_waiters:HashMap<AgentId,mpsc::Sender<()>>,
     acceptance_owners:std::collections::HashSet<AgentId>,
@@ -275,11 +277,15 @@ struct RuntimeState {
     remote_launching: HashSet<AgentId>,
     terminals: HashMap<uuid::Uuid, ProjectTerminalRecord>,
     terminal_by_project: HashMap<ditch_core::ProjectId, uuid::Uuid>,
+    terminal_opening: HashSet<ProjectId>,
+    terminal_closing: HashSet<Uuid>,
     subscribers: Vec<mpsc::SyncSender<String>>,
     event_replay: VecDeque<(u64, String)>,
     event_replay_bytes: usize,
     remote_reconcilers: HashSet<String>,
     remote_event_cursors: HashMap<String, (Uuid, u64)>,
+    remote_snapshot_cursors: HashMap<String, (Uuid, u64)>,
+    remote_terminal_attachments: HashMap<String, RemoteTerminalAttachment>,
     attention_subscribers: Vec<Sender<String>>,
     next_sequence: u64,
     instance_id: uuid::Uuid,
@@ -292,6 +298,7 @@ struct RuntimeState {
     remote_connections: ssh_remote::RemoteConnectionManager,
     remote_agent_hosts: HashMap<AgentId, String>,
     remote_terminal_hosts: HashMap<uuid::Uuid, String>,
+    remote_terminal_by_project: HashMap<ProjectId, Uuid>,
     setup_terminals: HashMap<uuid::Uuid, SetupTerminalRecord>,
     remote_attention_hosts: HashMap<uuid::Uuid, String>,
     remote_event_subscriptions: HashSet<String>,
@@ -304,12 +311,74 @@ struct RuntimeState {
     remote_runtime: bool,
     remote_maintenance: Option<(Uuid, Instant)>,
     remote_mutations: usize,
+    terminal_cleanup_active: bool,
+}
+
+#[derive(Default)]
+struct RemoteTerminalAttachment {
+    pending: usize,
+    bytes: usize,
+    overflow: bool,
+    events: VecDeque<ServerEvent>,
+}
+
+impl RuntimeState {
+    fn begin_terminal_attachment(&mut self, alias: &str) {
+        self.remote_terminal_attachments.entry(alias.to_owned()).or_default().pending += 1;
+    }
+
+    fn finish_terminal_attachment(&mut self, alias: &str, terminal: Option<&ProjectTerminal>) {
+        if let Some(terminal) = terminal {
+            if let Some(previous) = self.remote_terminal_by_project.insert(terminal.project_id, terminal.id) {
+                if previous != terminal.id { self.remote_terminal_hosts.remove(&previous); }
+            }
+            self.remote_terminal_hosts.insert(terminal.id, alias.to_owned());
+        }
+        let Some(mut pending) = self.remote_terminal_attachments.remove(alias) else { return; };
+        pending.pending = pending.pending.saturating_sub(1);
+        if let Some(terminal) = terminal {
+            if pending.overflow {
+                self.broadcast(ServerEvent::ProjectTerminalOutputGap { terminal_id: terminal.id });
+            }
+            let mut retained = VecDeque::new();
+            for event in pending.events.drain(..) {
+                let id = match &event {
+                    ServerEvent::ProjectTerminalOutput { terminal_id, .. }
+                    | ServerEvent::ProjectTerminalExited { terminal_id }
+                    | ServerEvent::ProjectTerminalOutputGap { terminal_id }
+                    | ServerEvent::ProjectTerminalFailed { terminal_id } => *terminal_id,
+                    _ => continue,
+                };
+                if id == terminal.id { forward_remote_event_locked(self, alias, event); }
+                else { retained.push_back(event); }
+            }
+            pending.events = retained;
+        }
+        if pending.pending != 0 { self.remote_terminal_attachments.insert(alias.to_owned(), pending); }
+    }
+
+    fn buffer_terminal_attachment(&mut self, alias: &str, event: ServerEvent) {
+        let Some(pending) = self.remote_terminal_attachments.get_mut(alias) else { return; };
+        let size = match &event { ServerEvent::ProjectTerminalOutput { data, .. } => data.len(), _ => 32 };
+        if pending.bytes + size > 256 * 1024 || pending.events.len() >= 512 {
+            pending.overflow = true;
+            if matches!(&event, ServerEvent::ProjectTerminalOutput { .. }) { return; }
+            // Lifecycle must survive an early-output flood. Its missing output
+            // is represented by the gap event when attachment completes.
+            pending.events.retain(|event| !matches!(event, ServerEvent::ProjectTerminalOutput { .. }));
+            while pending.events.len() >= 512 { pending.events.pop_front(); }
+            pending.bytes = pending.events.len() * 32;
+        }
+        pending.bytes += size;
+        pending.events.push_back(event);
+    }
 }
 
 struct ProjectTerminalRecord {
     descriptor: ProjectTerminal,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: Arc<project_terminal_io::Writer>,
+    output_done: Arc<AtomicBool>,
     child: Box<dyn portable_pty::Child + Send>,
 }
 
@@ -337,6 +406,38 @@ struct ActiveAgentChild {
     process_group_id: i32,
     child: Arc<Mutex<Child>>,
     app_server: bool,
+    prompt_started: Option<PromptClock>,
+}
+
+#[derive(Clone, Copy)]
+struct PromptClock {
+    instant: Instant,
+    utc: DateTime<Utc>,
+}
+
+impl PromptClock {
+    fn now() -> Self {
+        Self { instant: Instant::now(), utc: Utc::now() }
+    }
+
+    fn timing(
+        self,
+        finished: Self,
+        turn_id: Uuid,
+        footer_message_id: Uuid,
+        outcome: AgentTurnOutcome,
+    ) -> AgentTurnTiming {
+        AgentTurnTiming {
+            turn_id,
+            footer_message_id,
+            started_at: self.utc,
+            finished_at: finished.utc,
+            elapsed_ms: u64::try_from(
+                finished.instant.saturating_duration_since(self.instant).as_millis(),
+            ).unwrap_or(u64::MAX),
+            outcome,
+        }
+    }
 }
 
 impl RuntimeState {
@@ -449,11 +550,15 @@ impl RuntimeState {
             remote_launching: HashSet::new(),
             terminals: HashMap::new(),
             terminal_by_project: HashMap::new(),
+            terminal_opening: HashSet::new(),
+            terminal_closing: HashSet::new(),
             subscribers: Vec::new(),
             event_replay: VecDeque::new(),
             event_replay_bytes: 0,
             remote_reconcilers: HashSet::new(),
             remote_event_cursors: HashMap::new(),
+            remote_snapshot_cursors: HashMap::new(),
+            remote_terminal_attachments: HashMap::new(),
             attention_subscribers: Vec::new(),
             next_sequence: 1,
             instance_id: uuid::Uuid::new_v4(),
@@ -466,6 +571,7 @@ impl RuntimeState {
             remote_connections: ssh_remote::RemoteConnectionManager::default(),
             remote_agent_hosts: HashMap::new(),
             remote_terminal_hosts: HashMap::new(),
+            remote_terminal_by_project: HashMap::new(),
             setup_terminals: HashMap::new(),
             remote_attention_hosts: HashMap::new(),
             remote_event_subscriptions: HashSet::new(),
@@ -478,6 +584,7 @@ impl RuntimeState {
             remote_runtime,
             remote_maintenance,
             remote_mutations: 0,
+            terminal_cleanup_active: false,
         })
     }
 
@@ -507,6 +614,7 @@ impl RuntimeState {
             "attention_stream_v1".to_owned(),
             "transcript_pagination_v1".to_owned(),
             "project_files_v1".to_owned(),
+            "project_terminal_io_v1".to_owned(),
             "persistent_attention_read_v1".to_owned(),
             "always_on_web_access_v1".to_owned(),
             "ssh_remote_runtime_v1".to_owned(),
@@ -619,6 +727,7 @@ impl RuntimeState {
                 | ServerEvent::AttentionRead { .. }
         );
         let envelope = Envelope::new(SequencedEvent {
+            subscription_reset: false,
             epoch: self.instance_id,
             sequence: self.next_sequence,
             event,
@@ -637,8 +746,10 @@ impl RuntimeState {
         }
         let mut live = Vec::new();
         for tx in self.subscribers.drain(..) {
-            if tx.try_send(line.clone()).is_ok() {
-                live.push(tx);
+            match tx.try_send(line.clone()) {
+                Ok(()) => live.push(tx),
+                Err(mpsc::TrySendError::Full(_)) => eprintln!("runtime_subscriber_disconnected reason=overflow sequence={}", self.next_sequence - 1),
+                Err(mpsc::TrySendError::Disconnected(_)) => {},
             }
         }
         self.subscribers = live;
@@ -652,7 +763,7 @@ impl RuntimeState {
             }
             self.attention_subscribers = live;
         }
-        edition::after_broadcast(self);
+        edition::after_broadcast(self, &envelope.body.event);
     }
 
     fn persist_agent(&mut self, agent_id: AgentId) {
@@ -682,6 +793,9 @@ impl RuntimeState {
 
 #[derive(serde::Serialize)]
 struct SequencedEvent {
+    // True only for a subscription baseline when replay could not be used.
+    // Broadcast snapshots remain ordinary contiguous events.
+    subscription_reset: bool,
     epoch: Uuid,
     sequence: u64,
     event: ServerEvent,
@@ -787,7 +901,13 @@ fn start_remote_reconciler(state: Arc<Mutex<RuntimeState>>) {
                             if restarted {
                                 connections.disconnect(&alias);
                                 state.lock().unwrap().remote_event_cursors.remove(&alias);
-                                state.lock().unwrap().remote_terminal_hosts.retain(|_, host| host != &alias);
+                                {
+                                    let mut locked = state.lock().unwrap();
+                                    locked.remote_terminal_hosts.retain(|_, host| host != &alias);
+                                    let live = locked.remote_terminal_hosts.keys().copied().collect::<HashSet<_>>();
+                                    locked.remote_terminal_by_project.retain(|_, id| live.contains(id));
+                                    locked.remote_terminal_attachments.remove(&alias);
+                                }
                                 state.lock().unwrap().broadcast(ServerEvent::RemoteRuntimeRestarted { alias: alias.clone() });
                             }
                             reconcile_remote_snapshot(
@@ -826,6 +946,67 @@ fn start_remote_reconciler(state: Arc<Mutex<RuntimeState>>) {
     });
 }
 
+fn apply_remote_stream_event(
+    state: &Arc<Mutex<RuntimeState>>, alias: &str, epoch: Uuid, sequence: u64,
+    event: ServerEvent, output_gap: bool,
+) {
+    let mut guard = state.lock().unwrap();
+    // A poll may have installed a newer baseline while this stream was
+    // replaying. Never roll its state back or accept an old daemon epoch.
+    if guard
+        .remote_epochs
+        .get(alias)
+        .is_some_and(|known| *known != epoch)
+    {
+        return;
+    }
+    if !output_gap && guard
+        .remote_event_cursors
+        .get(alias)
+        .is_some_and(|(known, seq)| *known == epoch && *seq >= sequence)
+    {
+        return;
+    }
+    let terminal_event = matches!(&event, ServerEvent::ProjectTerminalOutput { .. }
+        | ServerEvent::ProjectTerminalExited { .. } | ServerEvent::ProjectTerminalOutputGap { .. }
+        | ServerEvent::ProjectTerminalFailed { .. });
+    if !terminal_event && !matches!(&event, ServerEvent::SnapshotReplaced(_))
+        && guard.remote_snapshot_cursors.get(alias).is_some_and(|(known, seq)| *known == epoch && *seq >= sequence) {
+        guard.remote_event_cursors.insert(alias.to_owned(), (epoch, sequence));
+        return;
+    }
+    if let ServerEvent::SnapshotReplaced(snapshot) = event {
+        // Only failed replay loses output; ordinary remote snapshots do not.
+        let ids = guard.remote_terminal_hosts.iter().filter_map(|(id, host)| (host == alias).then_some(*id)).collect::<Vec<_>>();
+        if output_gap {
+            for terminal_id in ids { guard.broadcast(ServerEvent::ProjectTerminalOutputGap { terminal_id }); }
+        }
+
+        let projects = guard
+            .projects
+            .values()
+            .filter(|project| {
+                ssh_remote::remote_alias(project) == Some(alias)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let task_generation = *guard.remote_task_generation.get(alias).unwrap_or(&0);
+        reconcile_remote_snapshot_locked(
+            &mut guard,
+            alias,
+            &projects,
+            epoch,
+            snapshot,
+            task_generation,
+        );
+    } else {
+        forward_remote_event_locked(&mut guard, alias, event);
+    }
+    guard
+        .remote_event_cursors
+        .insert(alias.to_owned(), (epoch, sequence));
+}
+
 fn ensure_remote_event_subscription(state: &Arc<Mutex<RuntimeState>>, alias: &str) {
     let connections = {
         let mut state = state
@@ -840,48 +1021,8 @@ fn ensure_remote_event_subscription(state: &Arc<Mutex<RuntimeState>>, alias: &st
     let alias_for_thread = alias.to_owned();
     thread::spawn(move || {
         let alias_for_event = alias_for_thread.clone();
-        let result = connections.stream_events(&alias_for_thread, |epoch, sequence, event| {
-            let mut guard = state_for_events.lock().unwrap();
-            // A poll may have installed a newer baseline while this stream was
-            // replaying. Never roll its state back or accept an old daemon epoch.
-            if guard
-                .remote_epochs
-                .get(&alias_for_event)
-                .is_some_and(|known| *known != epoch)
-            {
-                return;
-            }
-            if guard
-                .remote_event_cursors
-                .get(&alias_for_event)
-                .is_some_and(|(known, seq)| *known == epoch && *seq >= sequence)
-            {
-                return;
-            }
-            if let ServerEvent::SnapshotReplaced(snapshot) = event {
-                let projects = guard
-                    .projects
-                    .values()
-                    .filter(|project| {
-                        ssh_remote::remote_alias(project) == Some(alias_for_event.as_str())
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let task_generation = *guard.remote_task_generation.get(&alias_for_event).unwrap_or(&0);
-                reconcile_remote_snapshot_locked(
-                    &mut guard,
-                    &alias_for_event,
-                    &projects,
-                    epoch,
-                    snapshot,
-                    task_generation,
-                );
-            } else {
-                forward_remote_event_locked(&mut guard, &alias_for_event, event);
-            }
-            guard
-                .remote_event_cursors
-                .insert(alias_for_event.clone(), (epoch, sequence));
+        let result = connections.stream_events(&alias_for_thread, |epoch, sequence, event, output_gap| {
+            apply_remote_stream_event(&state_for_events, &alias_for_event, epoch, sequence, event, output_gap);
         });
         let mut state = state_for_events
             .lock()
@@ -920,8 +1061,10 @@ fn forward_remote_event_locked(state: &mut RuntimeState, alias: &str, event: Ser
                 state.broadcast(ServerEvent::BoardExecutionChanged(execution));
             }
         }
-        ServerEvent::AgentStreamingText {agent_id,text} => {
-            if state.remote_agent_hosts.get(&agent_id).is_some_and(|host|host==alias) { state.broadcast(ServerEvent::AgentStreamingText{agent_id,text}); }
+        event @ ServerEvent::AgentStreamingText { agent_id, .. } => {
+            if state.remote_agent_hosts.get(&agent_id).is_some_and(|host| host == alias) {
+                state.broadcast(event);
+            }
         }
         ServerEvent::SkillsChanged {project_id} => {
             if project_id.is_some_and(|id|state.projects.values().any(|p|p.id==id&&ssh_remote::remote_alias(p)==Some(alias))) {state.broadcast(ServerEvent::SkillsChanged{project_id});}
@@ -1019,23 +1162,25 @@ fn forward_remote_event_locked(state: &mut RuntimeState, alias: &str, event: Ser
                 .insert(request.id, request.clone());
             state.broadcast(ServerEvent::PermissionRequested(request));
         }
-        ServerEvent::ProjectTerminalOutput { terminal_id, data } => {
-            if state
-                .remote_terminal_hosts
-                .get(&terminal_id)
-                .is_some_and(|host| host == alias)
-            {
-                state.broadcast(ServerEvent::ProjectTerminalOutput { terminal_id, data });
+        event @ (ServerEvent::ProjectTerminalOutput { .. }
+            | ServerEvent::ProjectTerminalExited { .. }
+            | ServerEvent::ProjectTerminalOutputGap { .. } | ServerEvent::ProjectTerminalFailed { .. }) => {
+            let id = match &event {
+                ServerEvent::ProjectTerminalOutput { terminal_id, .. }
+                | ServerEvent::ProjectTerminalExited { terminal_id }
+                | ServerEvent::ProjectTerminalOutputGap { terminal_id }
+                    | ServerEvent::ProjectTerminalFailed { terminal_id } => *terminal_id,
+                _ => unreachable!(),
+            };
+            if state.remote_terminal_hosts.get(&id).is_some_and(|host| host == alias) {
+                if matches!(&event, ServerEvent::ProjectTerminalExited { .. }) {
+                    state.remote_terminal_hosts.remove(&id);
+                    state.remote_terminal_by_project.retain(|_, terminal| *terminal != id);
+                }
+                state.broadcast(event);
+            } else {
+                state.buffer_terminal_attachment(alias, event);
             }
-        }
-        ServerEvent::ProjectTerminalExited { terminal_id }
-            if state
-                .remote_terminal_hosts
-                .get(&terminal_id)
-                .is_some_and(|host| host == alias) =>
-        {
-            state.remote_terminal_hosts.remove(&terminal_id);
-            state.broadcast(ServerEvent::ProjectTerminalExited { terminal_id });
         }
         // Snapshots and attention are reconciled authoritatively by the
         // bounded poller. Agent, permission, and terminal events need low
@@ -1099,14 +1244,16 @@ fn reconcile_remote_snapshot_locked(
         .map(|project| (project.id, project))
         .collect::<HashMap<_, _>>();
     if state
-        .remote_event_cursors
+        .remote_snapshot_cursors
         .get(alias)
         .is_some_and(|(seen_epoch, seq)| *seen_epoch == epoch && *seq > snapshot.event_sequence)
+        || state.remote_event_cursors.get(alias)
+            .is_some_and(|(seen_epoch, seq)| *seen_epoch == epoch && *seq > snapshot.event_sequence)
     {
         return;
     }
     state
-        .remote_event_cursors
+        .remote_snapshot_cursors
         .insert(alias.to_owned(), (epoch, snapshot.event_sequence));
     for project in &snapshot.projects {
         if project_ids.contains(&project.id) {
@@ -1459,7 +1606,7 @@ fn subscribe_since(
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (tx, rx) = mpsc::sync_channel::<String>(2048);
-    let initial = {
+    let (initial, ready) = {
         let mut guard = state.lock().unwrap();
         let last = guard.next_sequence.saturating_sub(1);
         let can_replay = cursor.is_some_and(|(epoch, sequence)| {
@@ -1483,6 +1630,7 @@ fn subscribe_since(
         } else {
             vec![
                 serde_json::to_string(&Envelope::new(SequencedEvent {
+                    subscription_reset: true,
                     epoch: guard.instance_id,
                     sequence: last,
                     event: ServerEvent::SnapshotReplaced(guard.snapshot()),
@@ -1491,12 +1639,18 @@ fn subscribe_since(
             ]
         };
         guard.subscribers.push(tx);
-        initial
+        let ready = serde_json::to_string(&Envelope::new(SequencedEvent {
+            subscription_reset: false,
+            epoch: guard.instance_id, sequence: last, event: ServerEvent::Heartbeat,
+        })).map_err(io::Error::other)?;
+        (initial, ready)
     };
     for line in initial {
         stream.write_all(line.as_bytes())?;
         stream.write_all(b"\n")?;
     }
+    stream.write_all(ready.as_bytes())?;
+    stream.write_all(b"\n")?;
     stream.flush()?;
     loop {
         let line = match rx.recv_timeout(Duration::from_secs(10)) {
@@ -1505,6 +1659,7 @@ fn subscribe_since(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let guard = state.lock().unwrap();
                 serde_json::to_string(&Envelope::new(SequencedEvent {
+                    subscription_reset: false,
                     epoch: guard.instance_id,
                     sequence: guard.next_sequence.saturating_sub(1),
                     event: ServerEvent::Heartbeat,
@@ -1526,6 +1681,7 @@ fn subscribe_attention(mut stream: UnixStream, state: Arc<Mutex<RuntimeState>>) 
             .expect("runtime state lock should not be poisoned");
         state.attention_subscribers.push(tx);
         let envelope = Envelope::new(SequencedEvent {
+            subscription_reset: false,
             epoch: state.instance_id,
             sequence: state.next_sequence.saturating_sub(1),
             event: ServerEvent::AttentionSnapshotReplaced(state.attention.clone()),
@@ -1698,6 +1854,7 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
         ClientRequest::RejoinAgent {
             agent_id,
             after_sequence,
+            pending_turn_ids,
         } => {
             if let Some((alias, connections)) = remote_agent_connection(&state, agent_id) {
                 return connections
@@ -1706,6 +1863,7 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                         ClientRequest::RejoinAgent {
                             agent_id,
                             after_sequence,
+                            pending_turn_ids,
                         },
                     )
                     .unwrap_or_else(|error| {
@@ -1722,6 +1880,14 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
             };
             let has_more = messages.len() > 200;
             messages.truncate(200);
+            let turn_timings = match guard.store.agent_turn_timings(
+                agent_id,
+                pending_turn_ids.into_iter().take(200)
+                    .chain(messages.iter().filter_map(|row| row.message.turn_id)),
+            ) {
+                Ok(timings) => timings,
+                Err(error) => return protocol_error("agent_store_failed", error.to_string()),
+            };
             ServerResponse::AgentRejoined {
                 epoch: guard.instance_id,
                 agent: record.run.clone(),
@@ -1730,6 +1896,7 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                     .map_or(after_sequence, |message| message.sequence),
                 messages,
                 has_more,
+                turn_timings,
                 permissions: guard
                     .pending_permissions
                     .values()
@@ -2225,8 +2392,10 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
             columns,
             rows,
         } => open_project_terminal_for_target(state, project_id, columns, rows),
-        ClientRequest::WriteProjectTerminal { terminal_id, data } => {
-            write_project_terminal_for_target(state, terminal_id, data)
+        ClientRequest::GetProjectTerminalStatus { project_id } => project_terminal_status_for_target(state, project_id),
+        ClientRequest::ResumeProjectTerminalInput { terminal_id } => resume_project_terminal_for_target(state, terminal_id),
+        ClientRequest::WriteProjectTerminal { terminal_id, data, expires_at_ms } => {
+            write_project_terminal_for_target(state, terminal_id, data, expires_at_ms)
         }
         ClientRequest::ResizeProjectTerminal {
             terminal_id,
@@ -2379,28 +2548,14 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                 .and_then(|backend| backend.activate_commercial_device(&installation))
             {
                 Ok(entitlement) => {
-                    edition::accept_commercial_entitlement(Arc::clone(&state), entitlement.clone());
-                    ServerResponse::CommercialEntitlement(entitlement)
+                    apply_commercial_activation(state, entitlement)
                 }
                 Err(error) => commercial_activation_error(error),
             }
         }
         ClientRequest::RedeemCommercialLicense { mut license_key } => {
-            let installation = state
-                .lock()
-                .expect("runtime state lock should not be poisoned")
-                .installation_identity
-                .clone();
             let secret = LicenseKey::new(std::mem::take(&mut license_key));
-            let response = HttpUpgradeBackend::official()
-                .and_then(|backend| backend.redeem(&installation, &secret));
-            // The deserialized protocol buffer is cleared before returning;
-            // LicenseKey clears the owned replacement on drop.
-            license_key.clear();
-            match response {
-                Ok(entitlement) => ServerResponse::CommercialEntitlement(entitlement),
-                Err(error) => commercial_service_error("commercial_redemption_failed", error),
-            }
+            activate_commercial_license(state, &secret)
         }
         ClientRequest::CommercialBillingManagement => {
             let installation = state
@@ -2823,31 +2978,34 @@ fn open_project_terminal_for_target(
         .expect("runtime state lock should not be poisoned")
         .remote_connections
         .clone();
-    match connections.request(
+    if !connections.wait_for_terminal_events(&alias) {
+        return protocol_error("terminal_events_connecting", "The remote output connection is still starting. Reconnect before opening a shell.");
+    }
+    state.lock().unwrap().begin_terminal_attachment(&alias);
+    let response = connections.request(
         &alias,
         ClientRequest::OpenProjectTerminal {
             project_id,
             columns,
             rows,
         },
-    ) {
-        Ok(ServerResponse::ProjectTerminal(terminal)) => {
-            state
-                .lock()
-                .expect("runtime state lock should not be poisoned")
-                .remote_terminal_hosts
-                .insert(terminal.id, alias);
-            ServerResponse::ProjectTerminal(terminal)
+    );
+    let response = match response {
+        Ok(ServerResponse::ProjectTerminal(t)) if t.project_id != project_id => {
+            Ok(protocol_error("terminal_identity_mismatch", "The remote runtime returned a terminal for another project."))
         }
-        Ok(response) => response,
-        Err(error) => protocol_error("remote_unavailable", error.to_string()),
-    }
+        other => other,
+    };
+    let descriptor = match &response { Ok(ServerResponse::ProjectTerminal(t)) => Some(t), _ => None };
+    state.lock().unwrap().finish_terminal_attachment(&alias, descriptor);
+    response.unwrap_or_else(|error| protocol_error("remote_unavailable", error.to_string()))
 }
 
 fn write_project_terminal_for_target(
     state: Arc<Mutex<RuntimeState>>,
     terminal_id: Uuid,
     data: Vec<u8>,
+    expires_at_ms: Option<i64>,
 ) -> ServerResponse {
     let remote = {
         let state = state
@@ -2863,11 +3021,11 @@ fn write_project_terminal_for_target(
         return connections
             .request(
                 &alias,
-                ClientRequest::WriteProjectTerminal { terminal_id, data },
+                ClientRequest::WriteProjectTerminal { terminal_id, data, expires_at_ms },
             )
             .unwrap_or_else(|error| protocol_error("remote_unavailable", error.to_string()));
     }
-    write_project_terminal(state, terminal_id, data)
+    write_project_terminal(state, terminal_id, data, expires_at_ms)
 }
 
 fn resize_project_terminal_for_target(
@@ -2906,18 +3064,25 @@ fn close_project_terminal_for_target(
     terminal_id: Uuid,
 ) -> ServerResponse {
     let remote = {
-        let mut state = state
+        let state = state
             .lock()
             .expect("runtime state lock should not be poisoned");
         state
             .remote_terminal_hosts
-            .remove(&terminal_id)
+            .get(&terminal_id).cloned()
             .map(|alias| (alias, state.remote_connections.clone()))
     };
     if let Some((alias, connections)) = remote {
-        return connections
-            .request(&alias, ClientRequest::CloseProjectTerminal { terminal_id })
+        let response = connections.request(&alias, ClientRequest::CloseProjectTerminal { terminal_id })
             .unwrap_or_else(|error| protocol_error("remote_unavailable", error.to_string()));
+        if matches!(response, ServerResponse::Accepted) {
+            let mut locked = state.lock().unwrap();
+            if locked.remote_terminal_hosts.remove(&terminal_id).is_some() {
+                locked.remote_terminal_by_project.retain(|_, id| *id != terminal_id);
+                locked.broadcast(ServerEvent::ProjectTerminalExited { terminal_id });
+            }
+        }
+        return response;
     }
     close_project_terminal(state, terminal_id)
 }
@@ -3702,138 +3867,144 @@ fn terminal_size(columns: u16, rows: u16) -> PtySize {
 
 fn open_project_terminal(
     state: Arc<Mutex<RuntimeState>>,
-    project_id: ditch_core::ProjectId,
+    project_id: ProjectId,
     columns: u16,
     rows: u16,
 ) -> ServerResponse {
-    let (project_root, existing) = {
-        let mut state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        state.reap_project_terminals();
-        let project = state
-            .projects
-            .values()
-            .find(|project| project.id == project_id);
-        let Some(project) = project else {
+    // Reserve creation per project without holding the runtime lock during spawn.
+    let project_root = {
+        let mut locked = state.lock().unwrap();
+        locked.reap_project_terminals();
+        let Some(project) = locked.projects.values().find(|p| p.id == project_id) else {
             return protocol_error("project_not_found", "The selected project no longer exists");
         };
-        let existing = state
-            .terminal_by_project
-            .get(&project_id)
-            .and_then(|id| state.terminals.get(id))
-            .map(|record| record.descriptor.clone());
-        (project.root.clone(), existing)
+        let root = project.root.clone();
+        if locked.terminal_by_project.get(&project_id).and_then(|id| locked.terminals.get(id))
+            .is_some_and(|t| t.output_done.load(Ordering::Acquire)) {
+            return protocol_error("terminal_output_unavailable", "The existing shell's output ended. Reconnect to inspect it, or explicitly Restart Terminal.");
+        }
+        if let Some(existing) = locked.terminal_by_project.get(&project_id).and_then(|id| locked.terminals.get(id)).map(|t| t.descriptor.clone()) {
+            // A fresh view has no historical output. This is not a gap in an
+            // attached stream and must not invalidate other attached views.
+            return ServerResponse::ProjectTerminal(existing);
+        }
+        if !locked.terminal_opening.insert(project_id) {
+            return protocol_error("terminal_opening", "The project shell is already opening. Retry shortly.");
+        }
+        root
     };
-    if let Some(existing) = existing {
-        return ServerResponse::ProjectTerminal(existing);
+    struct Opening(Arc<Mutex<RuntimeState>>, ProjectId);
+    impl Drop for Opening {
+        fn drop(&mut self) { self.0.lock().unwrap().terminal_opening.remove(&self.1); }
     }
-
+    let _opening = Opening(state.clone(), project_id);
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
-    let pty_system = native_pty_system();
-    let pair = match pty_system.openpty(terminal_size(columns, rows)) {
+    let pair = match native_pty_system().openpty(terminal_size(columns, rows)) {
         Ok(pair) => pair,
         Err(error) => return protocol_error("terminal_open_failed", error.to_string()),
+    };
+    let writer = match pair.master.as_raw_fd().ok_or_else(|| io::Error::other("PTY has no Unix descriptor"))
+        .and_then(project_terminal_io::Writer::new) {
+        Ok(writer) => Arc::new(writer),
+        Err(error) => return protocol_error("terminal_writer_failed", error.to_string()),
+    };
+    let mut reader = match writer.reader() {
+        Ok(reader) => reader,
+        Err(error) => return protocol_error("terminal_reader_failed", error.to_string()),
     };
     let mut command = CommandBuilder::new(&shell);
     command.arg("-l");
     command.cwd(&project_root);
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
-    let mut child = match pair.slave.spawn_command(command) {
+    let child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => return protocol_error("terminal_spawn_failed", error.to_string()),
     };
     drop(pair.slave);
-    let writer = match pair.master.take_writer() {
-        Ok(writer) => writer,
-        Err(error) => return protocol_error("terminal_writer_failed", error.to_string()),
-    };
-    let reader = match pair.master.try_clone_reader() {
-        Ok(reader) => reader,
-        Err(error) => return protocol_error("terminal_reader_failed", error.to_string()),
-    };
-    let terminal = ProjectTerminal {
-        id: uuid::Uuid::new_v4(),
-        project_id,
-        shell: shell.clone(),
-    };
+    let terminal = ProjectTerminal { id: Uuid::new_v4(), project_id, shell };
     let terminal_id = terminal.id;
-    let output_state = Arc::clone(&state);
+    let output_done = Arc::new(AtomicBool::new(false));
+    {
+        let mut locked = state.lock().unwrap();
+        locked.terminal_by_project.insert(project_id, terminal_id);
+        locked.terminals.insert(terminal_id, ProjectTerminalRecord {
+            descriptor: terminal.clone(),
+            master: Arc::new(Mutex::new(pair.master)),
+            writer,
+            output_done: output_done.clone(),
+            child,
+        });
+    }
     thread::spawn(move || {
-        let mut reader = reader;
         let mut buffer = [0_u8; 8192];
         loop {
-            match std::io::Read::read(&mut reader, &mut buffer) {
-                Ok(0) | Err(_) => break,
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
                 Ok(bytes) => {
-                    let mut state = output_state
-                        .lock()
-                        .expect("runtime state lock should not be poisoned");
-                    state.broadcast(ServerEvent::ProjectTerminalOutput {
-                        terminal_id,
-                        data: buffer[..bytes].to_vec(),
-                    });
+                    let mut locked = state.lock().unwrap();
+                    if !locked.terminals.contains_key(&terminal_id) { break; }
+                    locked.broadcast(ServerEvent::ProjectTerminalOutput { terminal_id, data: buffer[..bytes].to_vec() });
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if !state.lock().unwrap().terminals.contains_key(&terminal_id) { break; }
+                    use std::os::fd::AsRawFd;
+                    let mut descriptor = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    unsafe { libc::poll(&mut descriptor, 1, 100); }
+                }
+                Err(error) => {
+                    // Linux PTYs report EIO when their slave closes.
+                    if error.raw_os_error() != Some(libc::EIO) {
+                        eprintln!("terminal_reader terminal={terminal_id} error_kind={:?}", error.kind());
+                    }
+                    break;
                 }
             }
         }
-        let mut state = output_state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        state.broadcast(ServerEvent::ProjectTerminalExited { terminal_id });
+        output_done.store(true, Ordering::Release);
+        let mut reported = false;
+        loop {
+            let mut locked = state.lock().unwrap();
+            let Some(terminal) = locked.terminals.get_mut(&terminal_id) else { break; };
+            if matches!(terminal.child.try_wait(), Ok(Some(_))) {
+                locked.remove_project_terminal(terminal_id);
+                break;
+            }
+            if !reported {
+                terminal.writer.suspend();
+                locked.broadcast(ServerEvent::ProjectTerminalFailed { terminal_id });
+                reported = true;
+            }
+            drop(locked);
+            // Retain authority over a still-running shell after an I/O failure.
+            // Only explicit close/restart may terminate its work.
+            thread::sleep(Duration::from_millis(100));
+        }
     });
-
-    let mut state = state
-        .lock()
-        .expect("runtime state lock should not be poisoned");
-    // A request can race with another UI connection. Keep the first terminal
-    // for the project and terminate this just-created duplicate safely.
-    if let Some(existing_id) = state.terminal_by_project.get(&project_id).copied()
-        && let Some(existing) = state.terminals.get(&existing_id)
-    {
-        let _ = child.kill();
-        return ServerResponse::ProjectTerminal(existing.descriptor.clone());
-    }
-    state.terminal_by_project.insert(project_id, terminal_id);
-    state.terminals.insert(
-        terminal_id,
-        ProjectTerminalRecord {
-            descriptor: terminal.clone(),
-            master: Arc::new(Mutex::new(pair.master)),
-            writer: Arc::new(Mutex::new(writer)),
-            child,
-        },
-    );
     ServerResponse::ProjectTerminal(terminal)
 }
 
 fn write_project_terminal(
     state: Arc<Mutex<RuntimeState>>,
-    terminal_id: uuid::Uuid,
+    terminal_id: Uuid,
     data: Vec<u8>,
+    expires_at_ms: Option<i64>,
 ) -> ServerResponse {
-    let writer = {
-        let state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        state
-            .terminals
-            .get(&terminal_id)
-            .map(|record| Arc::clone(&record.writer))
-    };
+    let writer = state.lock().unwrap().terminals.get(&terminal_id).map(|t| t.writer.clone());
     let Some(writer) = writer else {
-        return protocol_error(
-            "terminal_not_found",
-            "The terminal session is no longer active",
-        );
+        return protocol_error("terminal_not_found", "The terminal session is no longer active");
     };
-    match writer
-        .lock()
-        .expect("terminal writer lock should not be poisoned")
-        .write_all(&data)
-    {
+    let remaining = expires_at_ms.map(|until| until.saturating_sub(Utc::now().timestamp_millis())).unwrap_or(2000);
+    if remaining <= 0 { return protocol_error("terminal_write_expired", "Input expired before dispatch; it was not sent"); }
+    let deadline = Instant::now() + Duration::from_millis(remaining as u64).min(project_terminal_io::WRITE_TIMEOUT);
+    let start = Instant::now();
+    match writer.write(&data, deadline) {
         Ok(()) => ServerResponse::Accepted,
-        Err(error) => protocol_error("terminal_write_failed", error.to_string()),
+        Err(code) => {
+            eprintln!("terminal_write terminal={terminal_id} elapsed_ms={} outcome={code}", start.elapsed().as_millis());
+            protocol_error(code, "Terminal input stopped. Reconnect and check the shell before resuming; input will not be replayed.")
+        }
     }
 }
 
@@ -3868,24 +4039,76 @@ fn resize_project_terminal(
     }
 }
 
-fn close_project_terminal(
-    state: Arc<Mutex<RuntimeState>>,
-    terminal_id: uuid::Uuid,
-) -> ServerResponse {
-    let mut terminal = {
-        let mut state = state
-            .lock()
-            .expect("runtime state lock should not be poisoned");
-        let Some(terminal) = state.terminals.remove(&terminal_id) else {
-            return ServerResponse::Accepted;
-        };
-        state
-            .terminal_by_project
-            .remove(&terminal.descriptor.project_id);
-        terminal
+fn close_project_terminal(state: Arc<Mutex<RuntimeState>>, terminal_id: Uuid) -> ServerResponse {
+    match close_project_terminal_sessions(&state, &[terminal_id]) {
+        Ok(()) => ServerResponse::Accepted,
+        Err(error) => protocol_error("terminal_close_failed", error.to_string()),
+    }
+}
+
+fn project_terminal_status_for_target(state: Arc<Mutex<RuntimeState>>, project_id: ProjectId) -> ServerResponse {
+    let Some(project) = project_by_id(&state, project_id) else {
+        return protocol_error("project_not_found", "The selected project no longer exists");
     };
-    let _ = terminal.child.kill();
-    ServerResponse::Accepted
+    if let Some(alias) = ssh_remote::remote_alias(&project) {
+        state.lock().unwrap().begin_terminal_attachment(alias);
+        ensure_remote_event_subscription(&state, alias);
+        let connections = state.lock().unwrap().remote_connections.clone();
+        if !connections.wait_for_terminal_events(alias) {
+            state.lock().unwrap().finish_terminal_attachment(alias, None);
+            return protocol_error("terminal_events_connecting", "The remote output connection is still reconnecting. Retry shortly.");
+        }
+        let response = match connections.request(alias, ClientRequest::GetProjectTerminalStatus { project_id }) {
+            Ok(ServerResponse::ProjectTerminalStatus { terminal: Some(ref t), .. }) if t.project_id != project_id => {
+                Ok(protocol_error("terminal_identity_mismatch", "The remote runtime returned a terminal for another project."))
+            }
+            other => other,
+        };
+        let descriptor = match &response {
+            Ok(ServerResponse::ProjectTerminalStatus { terminal, .. }) => terminal.as_ref(), _ => None
+        };
+        {
+            let mut locked = state.lock().unwrap();
+            if matches!(&response, Ok(ServerResponse::ProjectTerminalStatus { terminal: None, .. })) {
+                if let Some(old) = locked.remote_terminal_by_project.remove(&project_id) {
+                    locked.remote_terminal_hosts.remove(&old);
+                }
+            }
+            locked.finish_terminal_attachment(alias, descriptor);
+        }
+        return response.unwrap_or_else(|e| protocol_error("remote_unavailable", e.to_string()));
+    }
+    let mut locked = state.lock().unwrap();
+    locked.reap_project_terminals();
+    let terminal = locked.terminal_by_project.get(&project_id).and_then(|id| locked.terminals.get(id));
+    ServerResponse::ProjectTerminalStatus {
+        terminal: terminal.map(|t| t.descriptor.clone()),
+        input_suspended: terminal.is_some_and(|t| t.writer.suspended()),
+        output_available: terminal.is_some_and(|t| !t.output_done.load(Ordering::Acquire)),
+    }
+}
+
+fn resume_project_terminal_for_target(state: Arc<Mutex<RuntimeState>>, terminal_id: Uuid) -> ServerResponse {
+    let (remote, connections, writer) = {
+        let locked = state.lock().unwrap();
+        if locked.terminal_closing.contains(&terminal_id) {
+            return protocol_error("terminal_busy", "Terminal cleanup is still completing.");
+        }
+        if locked.terminals.get(&terminal_id).is_some_and(|t| t.output_done.load(Ordering::Acquire)) {
+            return protocol_error("terminal_output_unavailable", "The shell output stream ended. Restart Terminal to replace it.");
+        }
+        (locked.remote_terminal_hosts.get(&terminal_id).cloned(), locked.remote_connections.clone(),
+         locked.terminals.get(&terminal_id).map(|t| t.writer.clone()))
+    };
+    if let Some(alias) = remote {
+        return connections.request(&alias, ClientRequest::ResumeProjectTerminalInput { terminal_id })
+            .unwrap_or_else(|e| protocol_error("remote_unavailable", e.to_string()));
+    }
+    match writer.map(|w| w.resume()) {
+        Some(Ok(())) => ServerResponse::Accepted,
+        Some(Err(code)) => protocol_error(code, "The previous write has not finished. Retry shortly."),
+        None => protocol_error("terminal_not_found", "The terminal session is no longer active"),
+    }
 }
 
 fn discover_codex_models(
@@ -3981,6 +4204,7 @@ fn persist_launch_failure(
     project: Project,
     mut run: AgentRun,
     user_message: AgentChatMessage,
+    prompt_started: PromptClock,
     error: String,
 ) -> ServerResponse {
     run.state = AgentState::Failed;
@@ -3988,12 +4212,19 @@ fn persist_launch_failure(
     run.last_visible_action = Some("Codex could not be started".to_owned());
     run.state_evidence = error.clone();
     run.finished_at = Some(run.updated_at);
+    if let Some(turn_id) = user_message.turn_id {
+        run.last_turn_timing = Some(prompt_started.timing(
+            PromptClock::now(), turn_id, turn_id, AgentTurnOutcome::Failed,
+        ));
+    }
     run.resume_block_reason = run
         .native_session_id
         .is_none()
         .then_some(AgentResumeBlockReason::NoCodexThread);
     let system_message = AgentChatMessage {
         agent_id: run.id,
+        id: None,
+        turn_id: user_message.turn_id,
         role: AgentChatRole::System,
         text: error.clone(),
         created_at: Utc::now(),
@@ -4328,13 +4559,15 @@ fn wait_for_run_finalization(
 }
 
 fn finalize_stopped_run(state: &Arc<Mutex<RuntimeState>>, agent_id: AgentId, run_id: uuid::Uuid) {
+    let finished = PromptClock::now();
     let mut state = state
         .lock()
         .expect("runtime state lock should not be poisoned");
     if !is_current_run(&state, agent_id, run_id) {
         return;
     }
-    state.children.remove(&agent_id);
+    let started = state.children.remove(&agent_id).and_then(|child| child.prompt_started);
+    clear_app_server_stream(&mut state, agent_id);
     state.app_server_turns.remove(&agent_id);
     clear_agent_permissions(&mut state, agent_id);
     let Some(record) = state.agents.get_mut(&agent_id) else {
@@ -4350,8 +4583,8 @@ fn finalize_stopped_run(state: &Arc<Mutex<RuntimeState>>, agent_id: AgentId, run
         .native_session_id
         .is_none()
         .then_some(AgentResumeBlockReason::NoCodexThread);
-    let run = record.run.clone();
-    state.persist_agent(agent_id);
+    persist_prompt_completion(&mut state, agent_id, Some(run_id), started, finished);
+    let run = state.agents[&agent_id].run.clone();
     state.broadcast(ServerEvent::AgentChanged(run));
 }
 
@@ -5034,15 +5267,28 @@ fn append_message(
     text: String,
     run_id: Option<uuid::Uuid>,
 ) {
+    append_message_at(state, agent_id, role, text, run_id, Utc::now());
+}
+
+fn append_message_at(
+    state: &Arc<Mutex<RuntimeState>>,
+    agent_id: AgentId,
+    role: AgentChatRole,
+    text: String,
+    run_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+) {
     if text.trim().is_empty() {
         return;
     }
 
     let message = AgentChatMessage {
         agent_id,
+        id: (role == AgentChatRole::Assistant && run_id.is_some()).then(Uuid::new_v4),
+        turn_id: run_id,
         role,
         text,
-        created_at: Utc::now(),
+        created_at,
     };
 
     let mut state = state
@@ -5061,12 +5307,61 @@ fn append_message(
     state.broadcast(ServerEvent::AgentMessageAppended(message));
 }
 
+fn persist_prompt_completion(
+    state: &mut RuntimeState,
+    agent_id: AgentId,
+    run_id: Option<Uuid>,
+    started: Option<PromptClock>,
+    finished: PromptClock,
+) {
+    let (Some(run_id), Some(started)) = (run_id, started) else {
+        state.persist_agent(agent_id);
+        return;
+    };
+    let Some(record) = state.agents.get_mut(&agent_id) else {
+        return;
+    };
+    let outcome = match record.run.state {
+        AgentState::Completed => AgentTurnOutcome::Completed,
+        AgentState::Interrupted => AgentTurnOutcome::Interrupted,
+        AgentState::Failed => AgentTurnOutcome::Failed,
+        _ => {
+            state.persist_agent(agent_id);
+            return;
+        }
+    };
+    let footer_message_id = record.messages.iter().rev()
+        .take_while(|message| message.role != AgentChatRole::User)
+        .find(|message| {
+            message.turn_id == Some(run_id) && message.role == AgentChatRole::Assistant
+        })
+        .and_then(|message| message.id)
+        .unwrap_or(run_id);
+    let timing = started.timing(finished, run_id, footer_message_id, outcome);
+    let mut run = record.run.clone();
+    run.last_turn_timing = Some(timing.clone());
+    let home = state
+        .codex_home
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    match state.store.persist_completed_turn(
+        &run, record.terminal_failure.as_deref(), home.as_deref(), &timing,
+    ) {
+        Ok(()) => record.run = run,
+        Err(error) => {
+            eprintln!("{RUNTIME_IDENTITY} failed to persist turn timing: {error}");
+            state.persist_agent(agent_id);
+        }
+    }
+}
+
 fn finish_agent(
     state: &Arc<Mutex<RuntimeState>>,
     agent_id: AgentId,
     run_id: Option<uuid::Uuid>,
     code: Option<i32>,
 ) {
+    let finished = PromptClock::now();
     let mut state = state
         .lock()
         .expect("runtime state lock should not be poisoned");
@@ -5080,12 +5375,13 @@ fn finish_agent(
         .children
         .get(&agent_id)
         .is_some_and(|active| active.app_server);
-    state.children.remove(&agent_id);
+    let started = state.children.remove(&agent_id).and_then(|child| child.prompt_started);
     if app_server {
+        clear_app_server_stream(&mut state, agent_id);
         state.app_server_turns.remove(&agent_id);
         clear_agent_permissions(&mut state, agent_id);
     }
-    let (run, attention) = {
+    let attention = {
         let has_blocked_attention = state.attention.iter().any(|attention| {
             attention.agent_id == Some(agent_id)
                 && attention.kind == AttentionKind::Blocked
@@ -5187,9 +5483,10 @@ fn finish_agent(
             }),
             _ => None,
         };
-        (record.run.clone(), attention)
+        attention
     };
-    state.persist_agent(agent_id);
+    persist_prompt_completion(&mut state, agent_id, run_id, started, finished);
+    let run = state.agents[&agent_id].run.clone();
     state.broadcast(ServerEvent::AgentChanged(run));
     if let Some(wake)=state.acceptance_waiters.get(&agent_id) {let _=wake.send(());}
     if let Some(attention) = attention.filter(|_|!acceptance_owned) {
@@ -5410,6 +5707,8 @@ fn write_project_file(
         Ok(_) => return protocol_error("not_a_file", "path is not a file"),
         Err(response) => return response,
     };
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _write = WRITES.lock().unwrap();
     let original = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => return protocol_error("file_read_failed", error.to_string()),
@@ -5868,6 +6167,106 @@ fn commercial_activation_error(error: UpgradeError) -> ServerResponse {
         }
         error => protocol_error("commercial_activation_failed", error.to_string()),
     }
+}
+
+fn apply_commercial_activation(
+    state: Arc<Mutex<RuntimeState>>,
+    entitlement: ditch_upgrade::EntitlementSummary,
+) -> ServerResponse {
+    match edition::accept_commercial_entitlement(state, entitlement.clone()) {
+        Ok(()) => ServerResponse::CommercialEntitlement(entitlement),
+        Err(_) => protocol_error("commercial_activation_sync_pending",
+            "Relay saved the activation. Reopen License & Plans to synchronize this Mac."),
+    }
+}
+
+fn activate_commercial_license(
+    state: Arc<Mutex<RuntimeState>>,
+    key: &LicenseKey,
+) -> ServerResponse {
+    // License submissions are serialized independently of normal runtime work.
+    static ACTIVATION: Mutex<()> = Mutex::new(());
+    let Ok(_activation) = ACTIVATION.try_lock() else {
+        return protocol_error("commercial_activation_pending", "License activation is already in progress.");
+    };
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Pending {
+        operation: Uuid,
+        installation: Uuid,
+        generation: u64,
+    }
+    const SETTING: &str = "commercial_pending_license_activation";
+    let (identity, saved) = {
+        let runtime = state.lock().unwrap();
+        if runtime.remote_runtime {
+            return protocol_error("wrong_execution_target", "Activate Commercial on the Mac.");
+        }
+        let Ok(saved) = runtime.store.setting(SETTING) else {
+            return protocol_error("commercial_activation_failed", "Could not read the pending activation.");
+        };
+        (runtime.installation_identity.clone(), saved)
+    };
+    let backend = match HttpUpgradeBackend::official() {
+        Ok(backend) => backend,
+        Err(error) => return commercial_activation_error(error),
+    };
+    let pending = if let Some(saved) = saved.filter(|saved| !saved.is_empty()) {
+        let Ok(pending) = serde_json::from_str::<Pending>(&saved) else {
+            return protocol_error("commercial_activation_failed", "The pending activation could not be read.");
+        };
+        if pending.installation != identity.installation_id() {
+            return protocol_error("commercial_activation_failed", "The pending activation belongs to another installation.");
+        }
+        match backend.license_operation(&identity, pending.operation) {
+            Ok(entitlement) => return finish_commercial_license(state, entitlement, SETTING),
+            Err(UpgradeError::Relay { code, .. }) if code == "operation_unknown" => pending,
+            Err(error) => return commercial_activation_error(error),
+        }
+    } else {
+        let installation = match backend.commercial_installation(&identity) {
+            Ok(current) => current,
+            Err(error) => return commercial_activation_error(error),
+        };
+        let pending = Pending {
+            operation: Uuid::new_v4(),
+            installation: identity.installation_id(),
+            generation: installation.authority_generation,
+        };
+        let saved = serde_json::to_string(&pending).expect("pending activation serializes");
+        if state.lock().unwrap().store.set_setting(SETTING, &saved).is_err() {
+            return protocol_error("commercial_activation_failed", "Could not save the pending activation.");
+        }
+        pending
+    };
+    match backend.activate_license(&identity, pending.operation, pending.generation, key) {
+        Ok(entitlement) => finish_commercial_license(state, entitlement, SETTING),
+        Err(error) => {
+            if matches!(&error, UpgradeError::Network(_) | UpgradeError::InvalidResponse(_))
+                && let Ok(entitlement) = backend.license_operation(&identity, pending.operation)
+            {
+                return finish_commercial_license(state, entitlement, SETTING);
+            }
+            if matches!(&error, UpgradeError::Relay { code, .. }
+                if matches!(code.as_str(), "license_invalid" | "commercial_required" | "owner_conflict" |
+                    "mac_slot_unavailable" | "authority_changed"))
+            {
+                let _ = state.lock().unwrap().store.set_setting(SETTING, "");
+            }
+            commercial_activation_error(error)
+        }
+    }
+}
+
+fn finish_commercial_license(
+    state: Arc<Mutex<RuntimeState>>,
+    entitlement: ditch_upgrade::EntitlementSummary,
+    setting: &str,
+) -> ServerResponse {
+    let response = apply_commercial_activation(Arc::clone(&state), entitlement);
+    if matches!(&response, ServerResponse::CommercialEntitlement(_)) {
+        let _ = state.lock().unwrap().store.set_setting(setting, "");
+    }
+    response
 }
 
 fn commercial_service_error(default_code: &'static str, error: UpgradeError) -> ServerResponse {
@@ -6370,6 +6769,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6391,6 +6791,7 @@ esac
                 process_group_id,
                 child: Arc::clone(&child),
                 app_server: false,
+                prompt_started: None,
             },
         );
         let state = Arc::new(Mutex::new(runtime));
@@ -6454,6 +6855,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6478,6 +6880,7 @@ esac
                 process_group_id,
                 child: Arc::clone(&child),
                 app_server: false,
+                prompt_started: None,
             },
         );
         let state = Arc::new(Mutex::new(runtime));
@@ -6560,12 +6963,15 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
                 project_root: project.root,
                 messages: vec![AgentChatMessage {
                     agent_id,
+                    id: None,
+                    turn_id: None,
                     role: AgentChatRole::System,
                     text: "fixture failure".to_owned(),
                     created_at: now,
@@ -6644,6 +7050,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6707,6 +7114,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6785,6 +7193,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },
@@ -6850,6 +7259,7 @@ esac
                     started_at: now,
                     updated_at: now,
                     finished_at: None,
+                    last_turn_timing: None,
                     exit_code: None,
                     resume_block_reason: None,
                 },

@@ -111,7 +111,148 @@ class _HistoryClient extends _SnapshotClient {
   }
 }
 
+class _TimingClient extends _SnapshotClient {
+  static const timing = {
+    'turn_id': 'turn-a',
+    'footer_message_id': 'final-reply',
+    'elapsed_ms': 84000,
+    'outcome': 'completed',
+  };
+  final rejoins = <Map>[];
+
+  Map<String, dynamic> row(
+    int sequence,
+    String role,
+    String text, {
+    String? id,
+  }) => {
+    'sequence': sequence,
+    'message': {
+      'agent_id': 'agent-a',
+      'role': role,
+      'text': text,
+      'created_at': DateTime.utc(2026, 1, 1, 12, sequence).toIso8601String(),
+      'id': ?id,
+      if (id != null) 'turn_id': 'turn-a',
+    },
+  };
+
+  @override
+  Future<Map<String, dynamic>> request(Object body) async {
+    if (body is Map && body.containsKey('ListAgentMessages')) {
+      return {
+        'AgentMessages': {
+          'messages': [
+            for (var i = 1; i <= 25; i++) row(i, 'Assistant', 'Older reply $i'),
+            row(26, 'User', 'Recent prompt', id: 'turn-a'),
+            row(27, 'Assistant', 'Progress', id: 'progress-reply'),
+            row(28, 'Assistant', 'Finished response', id: 'final-reply'),
+          ],
+          'has_more': false,
+        },
+      };
+    }
+    if (body case {'RejoinAgent': final Map request}) {
+      rejoins.add(request);
+      return {
+        'AgentRejoined': {
+          'messages': [],
+          'next_sequence': 28,
+          'has_more': false,
+          'permissions': [],
+          'turn_timings': [timing],
+        },
+      };
+    }
+    return super.request(body);
+  }
+}
+
 void main() {
+  testWidgets('reconnect adds one footer to a loaded reply without scrolling', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const channel = MethodChannel('the_ditch/application');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      channel,
+      (call) async => switch (call.method) {
+        'runtimeAvailable' => true,
+        'getPaneWidths' => <String, double>{},
+        _ => null,
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      ),
+    );
+    final client = _TimingClient();
+    addTearDown(client.events.close);
+    await tester.pumpWidget(
+      MaterialApp(home: CommandCenterScreen(runtimeClient: client)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-header-agent-a')));
+    await tester.pumpAndSettle();
+
+    final transcript = find.byType(ConversationTranscript);
+    final list = find.descendant(
+      of: transcript,
+      matching: find.byType(ListView),
+    );
+    final viewport = tester.widget<ConversationTranscript>(transcript).viewport;
+    final footer = find.text('Completed in 1m 24s');
+    final reply = find.byKey(const ValueKey('final-reply'));
+    expect(footer, findsNothing);
+    expect(reply, findsOneWidget);
+    for (final (id, minute) in [('turn-a', 26), ('final-reply', 28)]) {
+      final row = find.byKey(ValueKey(id));
+      final context = tester.element(row);
+      final local = DateTime.utc(2026, 1, 1, 12, minute).toLocal();
+      final time = MaterialLocalizations.of(context).formatTimeOfDay(
+        TimeOfDay.fromDateTime(local),
+        alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+      );
+      expect(
+        find.descendant(of: row, matching: find.text(time)),
+        findsOneWidget,
+      );
+    }
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: tester.getCenter(list),
+        scrollDelta: const Offset(0, -180),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(viewport.isDetached, isTrue);
+    final anchor = find.byKey(const ValueKey('persisted:agent-a:24'));
+    final anchorY = tester.getTopLeft(anchor).dy;
+
+    // The reply is already behind the cursor. Only its timing arrives.
+    client.refresh();
+    await tester.pumpAndSettle();
+    expect(client.rejoins.single['after_sequence'], 28);
+    expect(client.rejoins.single['pending_turn_ids'], ['turn-a']);
+    expect(tester.getTopLeft(anchor).dy, closeTo(anchorY, 0.5));
+    expect(viewport.unseenCount, 0);
+    expect(viewport.isDetached, isTrue);
+
+    viewport.showLatest();
+    await tester.pumpAndSettle();
+    expect(footer, findsOneWidget);
+    expect(find.descendant(of: reply, matching: footer), findsOneWidget);
+    expect(find.byKey(const ValueKey('progress-reply')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+  });
+
   testWidgets(
     'runtime history and a concurrent live event retain their provenance',
     (tester) async {

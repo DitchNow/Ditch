@@ -103,6 +103,14 @@ pub struct Launch<'a> {
 }
 
 impl ActiveTurn {
+    pub fn response_pending(&self, request_id: Uuid) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .get(&request_id)
+            .is_some_and(|entry| entry.response.is_some())
+    }
+
     pub fn answer(
         &self,
         request_id: Uuid,
@@ -123,12 +131,20 @@ impl ActiveTurn {
                 answers.get(&question.id).is_none_or(|values| {
                     values.is_empty()
                         || values.len() > 20
-                        || values.iter().any(|v| v.len() > 20_000)
+                        || values
+                            .iter()
+                            .any(|v| v.trim().is_empty() || v.len() > 20_000)
                 })
             })
         {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+                // A validation failure is retryable only before any response
+                // has been reserved, including by another connected client.
+                if entry.response.is_some() {
+                    io::ErrorKind::AlreadyExists
+                } else {
+                    io::ErrorKind::InvalidInput
+                },
                 "Answer each requested question",
             ));
         }
@@ -213,6 +229,47 @@ fn send_approval_response(
     pending.response = Some(result.clone());
     pending.sent_at = Some(Instant::now());
     write_message(writer, &json!({"id":pending.rpc_id,"result":result}))
+        .map_err(|_| io::Error::other("Response delivery is uncertain; check request status"))
+}
+
+// Discover in the execution process (including SSH), without changing the
+// user's config or enabling interactive tools in hidden planning/naming jobs.
+fn supports_default_questions(client: &mut crate::app_server_client::Client) -> bool {
+    let mut cursor = None;
+    for _ in 0..8 {
+        let Ok(page) = client.call_timeout(
+            "experimentalFeature/list",
+            json!({"limit":100,"cursor":cursor}),
+            Duration::from_secs(5),
+        ) else {
+            return false;
+        };
+        if page["data"].as_array().is_some_and(|features| {
+            features.iter().any(|feature| {
+                feature["name"] == "default_mode_request_user_input"
+                    && matches!(
+                        feature["stage"].as_str(),
+                        Some("underDevelopment" | "beta" | "stable")
+                    )
+            })
+        }) {
+            return true;
+        }
+        let next = page["nextCursor"].as_str().map(str::to_owned);
+        if next.is_none() || next == cursor {
+            return false;
+        }
+        cursor = next;
+    }
+    false
+}
+
+fn configure_user_questions(params: &mut Value) {
+    params["config"]["features"]["default_mode_request_user_input"] = json!(true);
+    let existing = params["developerInstructions"].as_str().unwrap_or("");
+    params["developerInstructions"] = json!(format!(
+        "{existing}\nDitch renders request_user_input as an inline question card. When you need the user's answer or a choice to proceed, use request_user_input instead of presenting selectable choices only as a Markdown list. Keep ordinary explanations as text. Never use a clarification answer to bypass permission approvals."
+    ));
 }
 
 // Check the actual thread response before tool discovery or turn/start. Missing
@@ -262,6 +319,7 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
         launch.inference_provider,
     )?;
     client.set_roots(launch.extra_roots)?;
+    let user_questions = supports_default_questions(&mut client);
     // Discovery must happen in the same process that will load the thread.
     if !launch.execution_profile.skills.is_empty() {
         let catalog = client.call(
@@ -407,6 +465,11 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
             "summary":{"type":"string"},"changes":{"type":"array","items":{"type":"string"}},
             "checks":{"type":"array","items":{"type":"string"}},"remaining_work":{"type":"array","items":{"type":"string"}}
         }});
+    }
+    // Apply after restricted/OSS policy composition so neither replaces this
+    // feature or the existing developer instructions. Both start and resume use it.
+    if user_questions {
+        configure_user_questions(&mut thread_params);
     }
     if let Some(model) = launch.execution_profile.model.as_deref() {
         thread_params["model"] = json!(model);
@@ -981,10 +1044,17 @@ fn handle_line_with_policy(
             );
         }
         "item/tool/requestUserInput" | "tool/requestUserInput" => {
-            match serde_json::from_value::<Vec<ditch_core::AgentQuestion>>(
-                params.get("questions").cloned().unwrap_or(Value::Null),
-            ) {
-                Ok(questions) if !questions.is_empty() && questions.len() <= 3 => {
+            let mut raw = params.get("questions").cloned().unwrap_or(Value::Null);
+            // Some App Server versions encode an open question's options as null.
+            if let Some(questions) = raw.as_array_mut() {
+                for question in questions {
+                    if question.get("options") == Some(&Value::Null) {
+                        question.as_object_mut().unwrap().remove("options");
+                    }
+                }
+            }
+            match serde_json::from_value::<Vec<ditch_core::AgentQuestion>>(raw) {
+                Ok(questions) if valid_questions(&questions) => {
                     queue_approval(
                         &value,
                         pending,
@@ -1073,6 +1143,18 @@ fn handle_line_with_policy(
             }
         }
     }
+}
+
+fn valid_questions(questions: &[ditch_core::AgentQuestion]) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    !questions.is_empty()
+        && questions.len() <= 3
+        && questions.iter().all(|q| {
+            !q.id.trim().is_empty()
+                && ids.insert(&q.id)
+                && !q.question.trim().is_empty()
+                && q.options.iter().all(|o| !o.label.trim().is_empty())
+        })
 }
 
 fn handle_completed_item(params: &Value, events: &Sender<Event>) {
@@ -1400,6 +1482,18 @@ mod tests {
                 .is_err()
         );
         assert!(pending.lock().unwrap().contains_key(&request.id));
+        assert!(
+            control
+                .answer(
+                    request.id,
+                    std::collections::BTreeMap::from([
+                        ("choice".into(), vec![" ".into()]),
+                        ("note".into(), vec!["note".into()]),
+                    ])
+                )
+                .is_err()
+        );
+        assert!(!control.response_pending(request.id));
         control
             .answer(
                 request.id,
@@ -1423,6 +1517,112 @@ mod tests {
         assert!(control.answer(request.id, Default::default()).is_err());
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn question_write_failure_reserves_the_response_without_retrying() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let writer = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let control = ActiveTurn {
+            writer: writer.clone(),
+            pending: pending.clone(),
+            active_ids: Arc::new(Mutex::new(None)),
+        };
+        let (tx, rx) = mpsc::channel();
+        handle_line(
+            &json!({"id":"question","method":"item/tool/requestUserInput","params":{
+                "questions":[{"id":"answer","header":"Details","question":"What happened?"}]
+            }})
+            .to_string(),
+            &Arc::downgrade(&writer),
+            &pending,
+            &tx,
+            ProjectId::new(),
+            AgentId::new(),
+            Path::new("/tmp"),
+            "",
+            None,
+            None,
+            "never",
+            &json!({"type":"workspaceWrite"}),
+            &[],
+        );
+        let Event::ApprovalRequested(request) = rx.recv().unwrap() else {
+            panic!("missing question")
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let answers = std::collections::BTreeMap::from([("answer".into(), vec!["Details".into()])]);
+        let error = control.answer(request.id, answers.clone()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(control.response_pending(request.id));
+        assert_eq!(
+            control
+                .answer(request.id, Default::default())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        // An identical retry is acknowledged from the reservation, without
+        // writing again to the broken pipe. Different answers remain blocked.
+        assert!(control.answer(request.id, answers).is_ok());
+        assert_eq!(
+            control
+                .answer(
+                    request.id,
+                    std::collections::BTreeMap::from([("answer".into(), vec!["Changed".into()]),])
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn question_policy_composes_with_oss_and_restricted_settings() {
+        let mut params = json!({"developerInstructions":"Existing tool policy",
+            "config":{"features":{"apps":false,"multi_agent":false},"default_permissions":"task_scope"},
+            "approvalPolicy":"never","modelProvider":"oss"});
+        configure_user_questions(&mut params);
+        assert_eq!(
+            params["config"]["features"]["default_mode_request_user_input"],
+            true
+        );
+        assert_eq!(params["config"]["features"]["apps"], false);
+        assert_eq!(params["config"]["default_permissions"], "task_scope");
+        assert_eq!(params["approvalPolicy"], "never");
+        assert!(
+            params["developerInstructions"]
+                .as_str()
+                .unwrap()
+                .starts_with("Existing tool policy")
+        );
+    }
+
+    #[test]
+    fn question_schema_accepts_open_questions_and_rejects_duplicate_ids() {
+        let questions: Vec<ditch_core::AgentQuestion> = serde_json::from_value(json!([
+            {"id":"a","header":"Details","question":"What happened?"}
+        ]))
+        .unwrap();
+        assert!(valid_questions(&questions));
+        assert!(!valid_questions(&[
+            questions[0].clone(),
+            questions[0].clone()
+        ]));
+        assert!(!valid_questions(&[]));
+        let (tx, rx) = mpsc::channel();
+        handle_line(&json!({"id":"open","method":"tool/requestUserInput","params":{
+            "questions":[{"id":"a","header":"Details","question":"What happened?","options":null}]
+        }}).to_string(), &Weak::new(), &Arc::new(Mutex::new(HashMap::new())),
+            &tx, ProjectId::new(), AgentId::new(), Path::new("/tmp"), "", None, None,
+            "never", &json!({"type":"workspaceWrite"}), &[]);
+        assert!(matches!(rx.try_recv(), Ok(Event::ApprovalRequested(p)) if p.questions.len() == 1));
     }
 
     #[test]
@@ -1544,6 +1744,8 @@ mod tests {
 read initialize
 printf '%s\n' '{{"id":1,"result":{{"userAgent":"fake"}}}}'
 read initialized
+read features
+printf '%s\n' '{{"id":2,"result":{{"data":[{{"name":"default_mode_request_user_input","stage":"underDevelopment"}}],"nextCursor":null}}}}'
 read thread_start
 printf '%s\n' "$thread_start" > '{}'
 printf '%s\n' '{{"id":"ditch:thread","result":{{"thread":{{"id":"thr_remote"}}}}}}'
@@ -1655,6 +1857,8 @@ printf '%s\n' '{{"method":"turn/completed","params":{{"turn":{{"id":"turn_remote
 read initialize
 printf '%s\n' '{"id":1,"result":{}}'
 read initialized
+read features
+printf '%s\n' '{"id":2,"result":{"data":[],"nextCursor":null}}'
 read resume
 printf '%s' '{"id":"ditch:thread","result":'
 "#).unwrap();

@@ -101,11 +101,14 @@ mod task_queue_tests {
             started_at: now,
             updated_at: now,
             finished_at: Some(now),
+            last_turn_timing: None,
             exit_code: None,
             resume_block_reason: None,
         };
         let message = AgentChatMessage {
             agent_id: run.id,
+            id: None,
+            turn_id: None,
             role: AgentChatRole::User,
             text: "Earlier conversation".into(),
             created_at: now,

@@ -67,6 +67,7 @@ where
             started_at: now,
             updated_at: now,
             finished_at: None,
+            last_turn_timing: None,
             exit_code: None,
             resume_block_reason: None,
         })

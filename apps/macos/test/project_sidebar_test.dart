@@ -1,3 +1,4 @@
+import 'package:the_ditch/hosted_projects.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -99,6 +100,8 @@ Widget sidebar(
   ValueChanged<DitchProject>? onSelect,
   Future<void> Function(DitchProject, String)? onRename,
   List<DitchProject> shownProjects = projects,
+  List<HostedProject> hostedProjects = const [],
+  ValueChanged<HostedProject>? onSelectHosted,
 }) => MaterialApp(
   theme: dark ? DitchTheme.dark() : DitchTheme.light(),
   builder: (context, child) => MediaQuery(
@@ -111,6 +114,8 @@ Widget sidebar(
       child: ProjectSidebar(
         width: width,
         projects: shownProjects,
+        hostedProjects: hostedProjects,
+        onSelectHosted: onSelectHosted,
         controller: controller,
         remoteHostStatus: const {'production': 'offline'},
         selectedProjectKey: local.id,
@@ -135,6 +140,52 @@ Widget sidebar(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('hosted group membership is independent of identical local IDs', (
+    tester,
+  ) async {
+    final controller = memoryController();
+    final group = controller.createGroup('Product');
+    controller.moveProject(local, group);
+    HostedProject? selected;
+    const hosted = HostedProject(
+      hostId: 'another-mac',
+      id: 'local',
+      name: 'Peer Website',
+      hostName: 'Office Mac',
+      available: true,
+    );
+    await tester.pumpWidget(
+      sidebar(
+        controller,
+        hostedProjects: [hosted],
+        onSelectHosted: (p) => selected = p,
+      ),
+    );
+    expect(find.text('Other Projects'), findsOneWidget);
+    await tester.tap(find.text('Peer Website'));
+    expect(selected?.key, 'another-mac/local');
+    expect(controller.groupForHosted(hosted.key), isNull);
+    await tester.tap(
+      find.byKey(const ValueKey('project-actions-another-mac/local')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Move to Group…'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(SimpleDialog),
+        matching: find.text('Product'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(controller.groupForHosted(hosted.key), group);
+    expect(controller.groupFor(local), group);
+    controller.toggleGroup(group);
+    await tester.pumpAndSettle();
+    expect(find.text('Peer Website'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
 
   Future<void> beginRename(WidgetTester tester, String id) async {
     await tester.tap(

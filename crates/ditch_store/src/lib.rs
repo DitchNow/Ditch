@@ -481,6 +481,10 @@ impl DitchStore {
             newest_first.truncate(limit);
         }
         newest_first.reverse();
+        let turn_timings = self.agent_turn_timings(
+            agent_id,
+            newest_first.iter().filter_map(|row| row.message.turn_id),
+        )?;
         Ok(AgentMessagePage {
             agent_id,
             next_before_sequence: has_more
@@ -488,7 +492,47 @@ impl DitchStore {
                 .flatten(),
             has_more,
             messages: newest_first,
+            turn_timings,
         })
+    }
+
+    pub fn agent_turn_timings(
+        &self,
+        agent_id: ditch_core::AgentId,
+        turn_ids: impl IntoIterator<Item = uuid::Uuid>,
+    ) -> Result<Vec<ditch_core::AgentTurnTiming>, StoreError> {
+        let mut query = self.connection.prepare_cached(
+            "SELECT timing_json FROM agent_turn_timings WHERE agent_id=?1 AND turn_id=?2",
+        )?;
+        let agent_id = agent_id.0.to_string();
+        let mut seen = std::collections::HashSet::new();
+        let mut timings = Vec::new();
+        for id in turn_ids {
+            if seen.insert(id)
+                && let Some(timing) = query
+                    .query_row(params![agent_id, id.to_string()], |row| {
+                        from_json(&row.get::<_, String>(0)?)
+                    })
+                    .optional()?
+            {
+                timings.push(timing);
+            }
+        }
+        Ok(timings)
+    }
+
+    pub fn persist_completed_turn(
+        &mut self,
+        run: &AgentRun,
+        terminal_failure: Option<&str>,
+        codex_home: Option<&str>,
+        timing: &ditch_core::AgentTurnTiming,
+    ) -> Result<(), StoreError> {
+        let tx = self.connection.transaction()?;
+        upsert_agent_tx(&tx, run, terminal_failure, codex_home)?;
+        insert_agent_turn_timing(&tx, run.id, timing)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn persist_new_agent(
@@ -514,6 +558,9 @@ impl DitchStore {
     ) -> Result<(), StoreError> {
         let tx = self.connection.transaction()?;
         upsert_agent_tx(&tx, run, Some(&system_message.text), codex_home)?;
+        if let Some(timing) = &run.last_turn_timing {
+            insert_agent_turn_timing(&tx, run.id, timing)?;
+        }
         let last: i64 = tx.query_row("SELECT COALESCE(MAX(sequence),0) FROM agent_messages WHERE agent_id=?1", [run.id.0.to_string()], |r| r.get(0))?;
         for (sequence, message) in [(last + 1, user_message), (last + 2, system_message)] {
             tx.execute(
@@ -610,7 +657,7 @@ impl DitchStore {
                     agent.terminal_failure.as_deref(),
                     agent.codex_home.as_deref(),
                 )?;
-                self.append_message(&AgentChatMessage { agent_id: agent.run.id, role: ditch_protocol::AgentChatRole::System, text: "Ditch Runtime restarted while this session was active. Start a new prompt to resume it safely.".to_owned(), created_at: Utc::now() })?;
+                self.append_message(&AgentChatMessage { agent_id: agent.run.id, id: None, turn_id: None, role: ditch_protocol::AgentChatRole::System, text: "Ditch Runtime restarted while this session was active. Start a new prompt to resume it safely.".to_owned(), created_at: Utc::now() })?;
                 count += 1;
             }
         }
@@ -667,6 +714,19 @@ fn upsert_agent_tx(
 ) -> Result<(), StoreError> {
     tx.execute("INSERT INTO agents(id,provider,state,launch_mode,project_id,native_session_id,current_prompt,last_visible_action,state_confidence,state_evidence,started_at,updated_at,run_json,terminal_failure,codex_home,task_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
         ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,state=excluded.state,native_session_id=excluded.native_session_id,current_prompt=excluded.current_prompt,last_visible_action=excluded.last_visible_action,state_confidence=excluded.state_confidence,state_evidence=excluded.state_evidence,updated_at=excluded.updated_at,run_json=excluded.run_json,terminal_failure=excluded.terminal_failure,codex_home=COALESCE(agents.codex_home,excluded.codex_home)", params![run.id.0.to_string(),to_json(&run.provider)?,to_json(&run.state)?,to_json(&run.launch_mode)?,run.project_id.0.to_string(),run.native_session_id,run.current_prompt,run.last_visible_action,run.state_confidence,run.state_evidence,run.started_at.to_rfc3339(),run.updated_at.to_rfc3339(),to_json(run)?,terminal_failure,codex_home,run.task_id.map(|id| id.0.to_string())])?;
+    Ok(())
+}
+
+fn insert_agent_turn_timing(
+    connection: &Connection,
+    agent_id: ditch_core::AgentId,
+    timing: &ditch_core::AgentTurnTiming,
+) -> Result<(), StoreError> {
+    connection.execute(
+        "INSERT INTO agent_turn_timings(agent_id,turn_id,timing_json) VALUES(?1,?2,?3)
+         ON CONFLICT(agent_id,turn_id) DO NOTHING",
+        params![agent_id.0.to_string(), timing.turn_id.to_string(), to_json(timing)?],
+    )?;
     Ok(())
 }
 
@@ -1022,11 +1082,14 @@ mod tests {
             started_at: now,
             updated_at: now,
             finished_at: None,
+            last_turn_timing: None,
             exit_code: None,
             resume_block_reason: None,
         };
         let message = AgentChatMessage {
             agent_id: run.id,
+            id: None,
+            turn_id: None,
             role: ditch_protocol::AgentChatRole::User,
             text: "hello".into(),
             created_at: now,
@@ -1041,6 +1104,8 @@ mod tests {
                 store
                     .append_message(&AgentChatMessage {
                         agent_id: run.id,
+                        id: None,
+                        turn_id: None,
                         role: ditch_protocol::AgentChatRole::Assistant,
                         text: format!("message-{index}"),
                         created_at: now,
@@ -1240,6 +1305,13 @@ CREATE TABLE IF NOT EXISTS agent_messages (
   message_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   PRIMARY KEY(agent_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS agent_turn_timings (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  turn_id TEXT NOT NULL,
+  timing_json TEXT NOT NULL,
+  PRIMARY KEY(agent_id, turn_id)
 );
 
 CREATE TABLE IF NOT EXISTS attention_events (

@@ -224,6 +224,7 @@ class _CommercialOffersClient extends DitchRuntimeClient {
   final String installedEdition;
   final String environment;
   final int activeAgents;
+  bool installationActive = false;
   int activationCalls = 0;
   bool failActivation = false;
   DitchRuntimeException? activationError;
@@ -385,6 +386,11 @@ class _RelayUpgradeClient extends _CommercialOffersClient {
       'mac_slots': _active ? 1 : 0,
       'iphone_slots': _active ? 1 : 0,
       'billing_management_available': _active,
+      if (installationActive)
+        'installation': {
+          'machine_state': 'active',
+          'activation_state': 'active',
+        },
     };
   }
 
@@ -1610,7 +1616,7 @@ void main() {
           );
           expect(
             find.text(
-              'Commercial is active on this Mac. Remote Control is ready.',
+              'Activated on this Mac',
             ),
             findsOneWidget,
           );
@@ -1623,6 +1629,25 @@ void main() {
     }
   }
 
+  testWidgets(
+    'License and Plans reloads active Mac status without an activation request',
+    (tester) async {
+      final client = _RelayUpgradeClient(
+        initiallyActive: true,
+        installedEdition: 'commercial',
+      )..installationActive = true;
+      for (var open = 0; open < 2; open++) {
+        await tester.pumpWidget(
+          MaterialApp(home: CommercialUpgradeDialog(client: client)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Activated on this Mac'), findsOneWidget);
+        expect(find.byKey(const Key('activate-commercial-device')), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      }
+      expect(client.activationCalls, 0);
+    },
+  );
   testWidgets(
     'activation slot failure preserves the paid license and offers retry without installing',
     (tester) async {
@@ -1646,7 +1671,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(client.activationCalls, 2);
       expect(
-        find.text('Commercial is active on this Mac. Remote Control is ready.'),
+        find.text('Activated on this Mac'),
         findsOneWidget,
       );
     },
@@ -1689,7 +1714,7 @@ void main() {
         expect(client.commercialReleaseCalls, 0);
         expect(
           find.text(
-            'Commercial is active on this Mac. Remote Control is ready.',
+            'Activated on this Mac',
           ),
           findsNothing,
         );
