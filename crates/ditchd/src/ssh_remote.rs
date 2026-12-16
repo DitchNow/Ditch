@@ -852,6 +852,16 @@ pub fn check_setup(
         }
     }
     let values = parse_preflight(&output.stdout);
+    check_setup_from_preflight(connections, alias, values)
+}
+
+// Keep setup evaluation shared with tests so they exercise the resulting
+// connection state and host identity lookup, not just capability predicates.
+fn check_setup_from_preflight(
+    connections: &RemoteConnectionManager,
+    alias: &str,
+    values: HashMap<String, String>,
+) -> Result<RemoteSetupStatus, SshError> {
     let os = values.get("os").cloned().unwrap_or_default();
     let arch = values.get("arch").cloned().unwrap_or_default();
     let supported = matches!(os.as_str(), "Linux" | "Darwin")
@@ -1081,18 +1091,23 @@ pub fn check_setup(
                     .capabilities
                     .iter()
                     .any(|c| c == "app_server_sessions_v2")
-                && runtime_identity_matches(&status);
-            daemon_epoch = Some(status.instance_id);
-            if !daemon_ready {
-                runtime_error = Some(if !runtime_identity_matches(&status) {
-                    "Remote runtime environment or edition does not match this app".to_owned()
-                } else {
-                    "Remote runtime lacks required capabilities; use Install / Repair".to_owned()
-                });
+                    && runtime_identity_matches(&status);
+                daemon_ready = oss_capable
+                    && status
+                        .capabilities
+                        .iter()
+                        .any(|c| c == "remote_runtime_protocol_v4");
+                daemon_epoch = Some(status.instance_id);
+                if !daemon_ready {
+                    runtime_error = Some(if !runtime_identity_matches(&status) {
+                        "Remote runtime environment or edition does not match this app".to_owned()
+                    } else {
+                        "Remote runtime lacks required capabilities; use Install / Repair".to_owned()
+                    });
+                }
             }
-          }
-          Err(error) => runtime_error = Some(error.to_string()),
-          _ => runtime_error = Some("Remote runtime returned an unexpected setup response".into()),
+            Err(error) => runtime_error = Some(error.to_string()),
+            _ => runtime_error = Some("Remote runtime returned an unexpected setup response".into()),
         }
         if daemon_ready && let Ok(ServerResponse::HostIdentity(status)) =
             connections.request(alias, ClientRequest::HostIdentityStatus)
@@ -1893,6 +1908,148 @@ for line in sys.stdin:
         assert!(desktop_project_setup_ready(
             true, true, true, true, true, true
         ));
+    }
+
+    fn setup_runtime_fixture() -> ditch_protocol::RuntimeStatus {
+        serde_json::from_value(serde_json::json!({
+            "identity": "fixture", "pid": 1, "socket_path": "fixture",
+            "active_session_count": 0,
+            "edition": super::super::RUNTIME_EDITION,
+            "deployment_environment": ditch_product::deployment::ENVIRONMENT,
+            "instance_id": Uuid::new_v4(),
+            "capabilities": ["remote_runtime_protocol_v4", "app_server_sessions_v2"]
+        })).unwrap()
+    }
+
+    fn evaluate_setup_fixture(
+        reply: ServerResponse,
+        authenticated: bool,
+        identity_available: bool,
+    ) -> (RemoteSetupStatus, Vec<&'static str>, Uuid) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let installation_id = Uuid::new_v4();
+        let connections = RemoteConnectionManager {
+            test_rpc: Some(Arc::new(move |_, _, request| match request {
+                ClientRequest::RuntimeStatus => {
+                    recorded.lock().unwrap().push("runtime");
+                    Ok(reply.clone())
+                }
+                ClientRequest::HostIdentityStatus => {
+                    recorded.lock().unwrap().push("identity");
+                    if !identity_available {
+                        return Err(SshError::Failed("Host identity unavailable".into()));
+                    }
+                    Ok(ServerResponse::HostIdentity(ditch_protocol::HostIdentityStatus {
+                        installation_id,
+                        signing_public_key: "fixture".into(),
+                        key_version: 1,
+                    }))
+                }
+                _ => panic!("Setup must only request runtime status and host identity"),
+            })),
+            ..Default::default()
+        };
+        let values = HashMap::from([
+            ("os".into(), "Linux".into()),
+            ("arch".into(), "x86_64".into()),
+            ("home".into(), "/home/fixture".into()),
+            ("git".into(), "git version fixture".into()),
+            ("codex".into(), "codex-cli fixture".into()),
+            ("codex_auth".into(), if authenticated { "ready" } else { "required" }.into()),
+            ("runtime".into(), serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "build_identifier": local_build(),
+                "deployment_environment": ditch_product::deployment::ENVIRONMENT,
+                "remote_runtime_protocol_version": ditch_protocol::REMOTE_RUNTIME_PROTOCOL_VERSION
+            }).to_string()),
+        ]);
+        let setup = check_setup_from_preflight(&connections, "fixture", values).unwrap();
+        let calls = calls.lock().unwrap().clone();
+        (setup, calls, installation_id)
+    }
+
+    #[test]
+    fn setup_accepts_compatible_runtime_and_reads_host_identity() {
+        let runtime = setup_runtime_fixture();
+        let epoch = runtime.instance_id;
+        let (setup, calls, installation_id) =
+            evaluate_setup_fixture(ServerResponse::RuntimeStatus(runtime), true, true);
+        assert_eq!(calls, ["runtime", "identity"]);
+        assert_eq!(setup.connection_state, "connected");
+        assert!(setup.ready);
+        assert_eq!(setup.remote_machine_id, Some(installation_id));
+        assert_eq!(setup.handshake.daemon_epoch, Some(epoch));
+        assert_eq!(setup.last_error, None);
+        for key in ["runtime", "oss_execution"] {
+            assert_eq!(setup.checks.iter().find(|c| c.key == key).unwrap().state, RemoteCheckState::Ready);
+        }
+    }
+
+    #[test]
+    fn setup_rejects_each_missing_required_runtime_capability() {
+        for missing in ["remote_runtime_protocol_v4", "app_server_sessions_v2"] {
+            let mut runtime = setup_runtime_fixture();
+            runtime.capabilities.retain(|c| c != missing);
+            let (setup, calls, _) =
+                evaluate_setup_fixture(ServerResponse::RuntimeStatus(runtime), true, true);
+            assert_eq!(calls, ["runtime"], "{missing}");
+            assert!(!setup.ready, "{missing}");
+            assert_eq!(setup.connection_state, "setup_required");
+            assert!(setup.remote_machine_id.is_none());
+            assert!(setup.last_error.as_deref().unwrap().contains("lacks required capabilities"));
+            assert_eq!(setup.checks.iter().find(|c| c.key == "runtime").unwrap().state, RemoteCheckState::InstallAvailable);
+        }
+    }
+
+    #[test]
+    fn setup_rejects_runtime_identity_mismatches() {
+        for wrong_environment in [false, true] {
+            let mut runtime = setup_runtime_fixture();
+            if wrong_environment {
+                runtime.deployment_environment = "another-environment".into();
+            } else {
+                runtime.edition = "another-edition".into();
+            }
+            let (setup, calls, _) =
+                evaluate_setup_fixture(ServerResponse::RuntimeStatus(runtime), true, true);
+            assert_eq!(calls, ["runtime"]);
+            assert!(!setup.ready);
+            assert_eq!(setup.connection_state, "setup_required");
+            assert!(setup.last_error.as_deref().unwrap().contains("environment or edition"));
+        }
+    }
+
+    #[test]
+    fn setup_keeps_authentication_separate_from_runtime_readiness() {
+        let (setup, calls, _) = evaluate_setup_fixture(
+            ServerResponse::RuntimeStatus(setup_runtime_fixture()), false, true,
+        );
+        assert_eq!(calls, ["runtime", "identity"]);
+        assert_eq!(setup.connection_state, "connected");
+        assert!(!setup.ready);
+        assert_eq!(setup.last_error, None);
+        assert_eq!(setup.checks.iter().find(|c| c.key == "codex_auth").unwrap().state, RemoteCheckState::AuthenticationRequired);
+        assert_eq!(setup.checks.iter().find(|c| c.key == "oss_execution").unwrap().state, RemoteCheckState::Ready);
+    }
+
+    #[test]
+    fn setup_requires_host_identity_before_project_readiness() {
+        let (setup, calls, _) = evaluate_setup_fixture(
+            ServerResponse::RuntimeStatus(setup_runtime_fixture()), true, false,
+        );
+        assert_eq!(calls, ["runtime", "identity"]);
+        assert!(!setup.ready);
+        assert!(setup.remote_machine_id.is_none());
+    }
+
+    #[test]
+    fn setup_rejects_unexpected_runtime_response() {
+        let (setup, calls, _) = evaluate_setup_fixture(ServerResponse::Accepted, true, true);
+        assert_eq!(calls, ["runtime"]);
+        assert!(!setup.ready);
+        assert_eq!(setup.connection_state, "setup_required");
+        assert!(setup.last_error.as_deref().unwrap().contains("unexpected setup response"));
     }
 
     #[test]
