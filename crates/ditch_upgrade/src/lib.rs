@@ -38,6 +38,8 @@ const OFFICIAL_BUILD_SESSION_SAFETY_MARGIN_SECONDS: i64 = 60;
 
 #[derive(Clone)]
 struct CachedOfficialBuildSession {
+    installation: Uuid,
+    origin: Url,
     bearer: String,
     expires_at: DateTime<Utc>,
 }
@@ -68,13 +70,15 @@ pub fn configure_official_build_credential(credential: &[u8]) -> bool {
 
 /// Returns the current short-lived official-build bearer for Commercial
 /// transports that share this process. The bearer never crosses IPC.
-pub fn cached_official_build_bearer() -> Option<String> {
+pub fn cached_official_build_bearer(installation: Uuid, origin: &str) -> Option<String> {
     OFFICIAL_BUILD_SESSION
         .get()?
         .lock()
         .ok()?
         .as_ref()
-        .filter(|session| session.expires_at > Utc::now())
+        .filter(|session| session.expires_at > Utc::now()
+            && session.installation == installation
+            && session.origin.as_str().trim_end_matches('/') == origin.trim_end_matches('/'))
         .map(|session| session.bearer.clone())
 }
 
@@ -344,7 +348,16 @@ fn parse_minor_amount(value: &str) -> Result<u128, UpgradeError> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EntitlementFreshness {
+    pub source_revision: u64,
+    pub verified_at_ms: i64,
+    pub revalidate_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EntitlementSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<EntitlementFreshness>,
     #[serde(default)]
     pub enabled_capabilities: Vec<String>,
     pub active: bool,
@@ -381,9 +394,10 @@ impl CommercialInstallation {
         if self.machine_id != identity.installation_id()
             || self.machine_key_version == 0
             || !(1..=9_007_199_254_740_991).contains(&self.authority_generation)
-            || !matches!(self.machine_state.as_str(), "unclaimed" | "active")
+            || !matches!(self.machine_state.as_str(), "unclaimed" | "active" | "disabled")
             || !matches!(self.activation_state.as_str(), "unallocated" | "active" | "deactivated")
-            || (self.machine_state == "active") != self.owner_id.is_some()
+            || (self.machine_state != "unclaimed") != self.owner_id.is_some()
+            || (self.machine_state == "disabled" && self.activation_state == "active")
             || (self.owner_id.is_none() && self.activation_state != "unallocated")
         {
             return Err(UpgradeError::InvalidResponse("invalid Commercial installation".into()));
@@ -751,13 +765,14 @@ impl HttpUpgradeBackend {
             deployment_environment: DEPLOYMENT_ENVIRONMENT,
         })
         .map_err(|error| UpgradeError::InvalidResponse(error.to_string()))?;
-        let response: OfficialBuildSessionEnvelope = self.machine_signed_json(
-            identity,
-            "POST",
-            "/v1/official-build/session",
-            &body,
-            Some(credential),
-        )?;
+        let exchange = |path: &str| self.machine_signed_json::<OfficialBuildSessionEnvelope>(
+            identity, "POST", path, &body, Some(credential),
+        );
+        let response = match exchange("/v1/official-build/session") {
+            Err(UpgradeError::Relay { code, .. }) if code == "machine_revoked" =>
+                exchange("/v1/official-build/session?recovery=1")?,
+            result => result?,
+        };
         let session = response.official_build_session;
         if session.expires_at <= Utc::now()
             || session.expires_at > Utc::now() + chrono::Duration::hours(1)
@@ -775,6 +790,8 @@ impl HttpUpgradeBackend {
             ));
         }
         Ok(CachedOfficialBuildSession {
+            installation: identity.installation_id(),
+            origin: self.origin.clone(),
             bearer: session.bearer,
             expires_at: session.expires_at,
         })
@@ -790,8 +807,8 @@ impl HttpUpgradeBackend {
             .map_err(|_| UpgradeError::Rejected)?
             .as_ref()
             .filter(|session| {
-                session.expires_at
-                    > Utc::now()
+                session.installation == identity.installation_id() && session.origin == self.origin
+                    && session.expires_at > Utc::now()
                         + chrono::Duration::seconds(OFFICIAL_BUILD_SESSION_SAFETY_MARGIN_SECONDS)
             })
             .cloned()
@@ -865,6 +882,8 @@ impl HttpUpgradeBackend {
         let url = self.endpoint(path_and_query)?;
         let mut request = if path_and_query == "/v1/commercial/license/activate"
             || path_and_query.starts_with("/v1/commercial/operations/")
+            || path_and_query.starts_with("/v1/commercial/devices/")
+            || path_and_query.starts_with("/v1/official-build/session")
             || path_and_query == "/v1/commercial/installation"
         {
             ureq::AgentBuilder::new().redirects(0)
@@ -902,7 +921,16 @@ impl HttpUpgradeBackend {
         body: &[u8],
     ) -> Result<ureq::Response, UpgradeError> {
         let bearer = self.official_build_bearer(identity)?;
-        self.machine_signed_response(identity, method, path_and_query, body, bearer.as_deref())
+        let response = self.machine_signed_response(identity, method, path_and_query, body, bearer.as_deref());
+        if bearer.is_some() && matches!(&response, Err(UpgradeError::Relay {code, ..}) if code == "official_build_required") {
+            if let Some(cache) = OFFICIAL_BUILD_SESSION.get() {
+                let mut guard = cache.lock().map_err(|_| UpgradeError::Rejected)?;
+                if guard.as_ref().map(|s| &s.bearer) == bearer.as_ref() { *guard = None; }
+            }
+            let renewed = self.official_build_bearer(identity)?;
+            return self.machine_signed_response(identity, method, path_and_query, body, renewed.as_deref());
+        }
+        response
     }
 
     fn machine_signed_json<R: for<'de> Deserialize<'de>>(
@@ -972,6 +1000,8 @@ impl HttpUpgradeBackend {
 
 #[derive(Deserialize)]
 struct RelayEntitlement {
+    #[serde(default)]
+    freshness: Option<EntitlementFreshness>,
     plan: String,
     status: String,
     #[serde(default)]
@@ -1051,6 +1081,7 @@ impl From<RelayEntitlement> for EntitlementSummary {
             plan: (value.plan != "community").then_some(value.plan),
             status: value.status,
             expires_at: value.valid_until,
+            freshness: value.freshness,
             mac_slots: value.capabilities.remote_control.macs.allowed,
             iphone_slots: value.capabilities.remote_control.ios.allowed,
             installation: value.installation,
@@ -1175,6 +1206,12 @@ impl HttpUpgradeBackend {
         &self,
         identity: &InstallationIdentity,
     ) -> Result<CommercialInstallation, UpgradeError> {
+        self.installation_features(identity).map(|(current, _)| current)
+    }
+
+    fn installation_features(
+        &self, identity: &InstallationIdentity,
+    ) -> Result<(CommercialInstallation, bool), UpgradeError> {
         #[derive(Deserialize)]
         struct Response {
             protocol_version: u16,
@@ -1187,11 +1224,13 @@ impl HttpUpgradeBackend {
         if response.protocol_version != 1
             || response.features.get("license_activation") != Some(&1)
             || response.features.get("operation_receipts") != Some(&1)
+            || (response.installation.machine_state == "disabled"
+                && response.features.get("license_disabled_recovery") != Some(&1))
         {
             return Err(UpgradeError::InvalidResponse("unsupported license activation".into()));
         }
         response.installation.validate(identity)?;
-        Ok(response.installation)
+        Ok((response.installation, response.features.get("setup_lifecycle") == Some(&1)))
     }
 
     pub fn activate_license(
@@ -1201,17 +1240,27 @@ impl HttpUpgradeBackend {
         generation: u64,
         key: &LicenseKey,
     ) -> Result<EntitlementSummary, UpgradeError> {
+        self.activate_license_with_recovery(identity, operation, generation, key, false)
+    }
+
+    pub fn activate_license_with_recovery(
+        &self, identity: &InstallationIdentity, operation: Uuid, generation: u64,
+        key: &LicenseKey, enable_disabled: bool,
+    ) -> Result<EntitlementSummary, UpgradeError> {
         #[derive(Serialize)]
         struct Request<'a> {
             protocol_version: u16,
             operation_id: Uuid,
             expected_authority_generation: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            enable_disabled: Option<bool>,
             license_key: &'a str,
         }
         let body = Zeroizing::new(serde_json::to_vec(&Request {
             protocol_version: 1,
             operation_id: operation,
             expected_authority_generation: generation,
+            enable_disabled: enable_disabled.then_some(true),
             license_key: key.expose(),
         }).map_err(|_| UpgradeError::Rejected)?);
         self.license_result(identity, operation, "POST", "/v1/commercial/license/activate", &body)
@@ -1251,6 +1300,54 @@ impl HttpUpgradeBackend {
             return Err(UpgradeError::InvalidResponse("invalid license activation receipt".into()));
         }
         Ok(response.entitlement.into())
+    }
+
+    /// Reactivation of an already attached Mac is separate from license entry.
+    /// A signed installation read negotiates the guarded form before any mutation.
+    pub fn reactivate_this_mac(
+        &self, identity: &InstallationIdentity,
+    ) -> Result<EntitlementSummary, UpgradeError> {
+        let (current, guarded) = self.installation_features(identity)?;
+        if current.machine_state != "active" {
+            return Err(UpgradeError::Relay {
+                code: "authority_changed".into(),
+                message: "Check the license on this Mac before activating.".into(),
+            });
+        }
+        if !guarded {
+            return self.activate_commercial_device(identity);
+        }
+        #[derive(Deserialize)]
+        struct Receipt {
+            protocol_version: u16,
+            operation_id: Uuid,
+            outcome: String,
+            installation: CommercialInstallation,
+            entitlement: RelayEntitlement,
+        }
+        let operation = Uuid::new_v4();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "protocol_version": 1,
+            "operation_id": operation,
+            "expected_authority_generation": current.authority_generation,
+            "resource_kind": "desktop_mac",
+        })).map_err(|_| UpgradeError::Rejected)?;
+        let path = format!("/v1/commercial/devices/{}/activate", current.machine_id);
+        let receipt: Receipt = match self.signed_json(identity, "POST", &path, &body) {
+            Err(UpgradeError::Network(_) | UpgradeError::InvalidResponse(_)) => {
+                let lookup = format!("/v1/commercial/operations/{operation}");
+                self.signed_json(identity, "GET", &lookup, b"")?
+            }
+            result => result?,
+        };
+        receipt.installation.validate(identity)?;
+        if receipt.protocol_version != 1 || receipt.operation_id != operation || receipt.outcome != "activate"
+            || receipt.installation.owner_id != current.owner_id || !receipt.installation.is_active()
+            || receipt.entitlement.installation.as_ref() != Some(&receipt.installation)
+        {
+            return Err(UpgradeError::InvalidResponse("Mac reactivation could not be verified.".into()));
+        }
+        Ok(receipt.entitlement.into())
     }
 
     pub fn activate_commercial_device(
@@ -1905,6 +2002,7 @@ mod tests {
                 mac_slots: u16::from(active),
                 iphone_slots: u16::from(active),
                 installation: None,
+                freshness: None,
                 billing_management_available: active,
                 renewal_available: !active,
                 current_license: CurrentLicenseSummary {

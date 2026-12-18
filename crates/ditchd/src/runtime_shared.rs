@@ -2545,7 +2545,7 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                 .installation_identity
                 .clone();
             match HttpUpgradeBackend::official()
-                .and_then(|backend| backend.activate_commercial_device(&installation))
+                .and_then(|backend| backend.reactivate_this_mac(&installation))
             {
                 Ok(entitlement) => {
                     apply_commercial_activation(state, entitlement)
@@ -2553,9 +2553,9 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                 Err(error) => commercial_activation_error(error),
             }
         }
-        ClientRequest::RedeemCommercialLicense { mut license_key } => {
+        ClientRequest::RedeemCommercialLicense { mut license_key, operation_id, expected_authority_generation, enable_disabled } => {
             let secret = LicenseKey::new(std::mem::take(&mut license_key));
-            activate_commercial_license(state, &secret)
+            activate_commercial_license(state, &secret, operation_id, expected_authority_generation, enable_disabled)
         }
         ClientRequest::CommercialBillingManagement => {
             let installation = state
@@ -6183,6 +6183,9 @@ fn apply_commercial_activation(
 fn activate_commercial_license(
     state: Arc<Mutex<RuntimeState>>,
     key: &LicenseKey,
+    operation_id: Option<Uuid>,
+    expected_generation: Option<u64>,
+    enable_disabled: bool,
 ) -> ServerResponse {
     // License submissions are serialized independently of normal runtime work.
     static ACTIVATION: Mutex<()> = Mutex::new(());
@@ -6194,6 +6197,10 @@ fn activate_commercial_license(
         operation: Uuid,
         installation: Uuid,
         generation: u64,
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        enable_disabled: bool,
     }
     const SETTING: &str = "commercial_pending_license_activation";
     let (identity, saved) = {
@@ -6214,21 +6221,39 @@ fn activate_commercial_license(
         let Ok(pending) = serde_json::from_str::<Pending>(&saved) else {
             return protocol_error("commercial_activation_failed", "The pending activation could not be read.");
         };
-        if pending.installation != identity.installation_id() {
+        if pending.installation != identity.installation_id()
+            || pending.origin.as_deref().is_some_and(|origin| origin != ditch_upgrade::CONFIGURED_UPGRADE_API_ORIGIN) {
             return protocol_error("commercial_activation_failed", "The pending activation belongs to another installation.");
         }
         match backend.license_operation(&identity, pending.operation) {
             Ok(entitlement) => return finish_commercial_license(state, entitlement, SETTING),
-            Err(UpgradeError::Relay { code, .. }) if code == "operation_unknown" => pending,
-            Err(error) => return commercial_activation_error(error),
+            Err(UpgradeError::Relay { code, .. }) if code == "operation_unknown" => {
+                if pending.enable_disabled != enable_disabled || expected_generation.is_some_and(|g| g != pending.generation) {
+                    let _ = state.lock().unwrap().store.set_setting(SETTING, "");
+                    return protocol_error("authority_changed", "Reload License & Plans before retrying.");
+                }
+                pending
+            }
+            Err(error) => {
+                if matches!(&error, UpgradeError::Relay { code, .. } if code == "authority_changed") {
+                    let _ = state.lock().unwrap().store.set_setting(SETTING, "");
+                }
+                return commercial_activation_error(error);
+            }
         }
     } else {
         let installation = match backend.commercial_installation(&identity) {
             Ok(current) => current,
             Err(error) => return commercial_activation_error(error),
         };
+        if expected_generation.is_some_and(|g| g != installation.authority_generation)
+            || enable_disabled != (installation.machine_state == "disabled") {
+            return protocol_error("authority_changed", "Reload License & Plans before retrying.");
+        }
         let pending = Pending {
-            operation: Uuid::new_v4(),
+            origin: Some(ditch_upgrade::CONFIGURED_UPGRADE_API_ORIGIN.into()),
+            enable_disabled,
+            operation: operation_id.unwrap_or_else(Uuid::new_v4),
             installation: identity.installation_id(),
             generation: installation.authority_generation,
         };
@@ -6238,7 +6263,7 @@ fn activate_commercial_license(
         }
         pending
     };
-    match backend.activate_license(&identity, pending.operation, pending.generation, key) {
+    match backend.activate_license_with_recovery(&identity, pending.operation, pending.generation, key, pending.enable_disabled) {
         Ok(entitlement) => finish_commercial_license(state, entitlement, SETTING),
         Err(error) => {
             if matches!(&error, UpgradeError::Network(_) | UpgradeError::InvalidResponse(_))
@@ -6247,8 +6272,8 @@ fn activate_commercial_license(
                 return finish_commercial_license(state, entitlement, SETTING);
             }
             if matches!(&error, UpgradeError::Relay { code, .. }
-                if matches!(code.as_str(), "license_invalid" | "commercial_required" | "owner_conflict" |
-                    "mac_slot_unavailable" | "authority_changed"))
+                if matches!(code.as_str(), "machine_removed" | "replacement_key_required" | "license_invalid" | "commercial_required" | "owner_conflict" |
+                    "mac_slot_unavailable" | "authority_changed" | "license_first_mac_required" | "operation_conflict"))
             {
                 let _ = state.lock().unwrap().store.set_setting(SETTING, "");
             }
