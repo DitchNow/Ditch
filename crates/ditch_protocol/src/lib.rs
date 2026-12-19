@@ -331,6 +331,12 @@ pub enum ClientRequest {
     ActivateCommercialDevice,
     RedeemCommercialLicense {
         license_key: String,
+        #[serde(default)]
+        operation_id: Option<Uuid>,
+        #[serde(default)]
+        expected_authority_generation: Option<u64>,
+        #[serde(default)]
+        enable_disabled: bool,
     },
     CommercialBillingManagement,
     CheckCommercialRelease,

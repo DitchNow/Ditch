@@ -292,6 +292,44 @@ class _CommercialOffersClient extends DitchRuntimeClient {
   };
 }
 
+class _RejoinVerification implements HostedProjectsController {
+  int prompts = 0;
+
+  @override
+  Future<bool> verifyMac(BuildContext context) async => ++prompts > 1;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _RemovedMacClient extends _CommercialOffersClient {
+  _RemovedMacClient() : super(installedEdition: 'commercial');
+  final requests = <Object>[];
+
+  @override
+  Future<Map<String, dynamic>> commercialEntitlement() async =>
+      throw const DitchRuntimeException('machine_removed', 'Removed');
+
+  @override
+  Future<Map<String, dynamic>> request(Object body) async {
+    requests.add(body);
+    if (requests.length == 1) {
+      throw const DitchRuntimeException('license_invalid', 'Invalid');
+    }
+    return {
+      'CommercialEntitlement': {
+        'active': true,
+        'plan': 'commercial_monthly',
+        'status': 'active',
+        'installation': {
+          'machine_state': 'active',
+          'activation_state': 'active',
+        },
+      },
+    };
+  }
+}
+
 class _CatalogFailureClient extends _CommercialOffersClient {
   @override
   Future<CommercialOfferCatalog> commercialOffers() async {
@@ -1138,6 +1176,51 @@ void main() {
       findsNothing,
     );
     expect(find.text('Choose Commercial'), findsNothing);
+  });
+
+  testWidgets('removed Mac explicitly rejoins and can retry a rejected key', (
+    tester,
+  ) async {
+    final client = _RemovedMacClient();
+    final hosted = _RejoinVerification();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CommercialUpgradeDialog(client: client, hostedProjects: hosted),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final field = find.byKey(const Key('commercial-license-key'));
+    expect(field, findsNothing);
+    await tester.tap(find.text('Add this Mac again'));
+    await tester.pumpAndSettle();
+    expect(client.requests, isEmpty);
+    for (final value in ['invalid', 'current']) {
+      await tester.enterText(field, value);
+      await tester.ensureVisible(find.text('Add Mac'));
+      await tester.tap(find.text('Add Mac'));
+      await tester.pumpAndSettle();
+      expect(client.requests.last, {
+        'ReenrollRemovedMac': {'license_key': value},
+      });
+      if (value == 'invalid') {
+        expect(find.text('This license key could not be verified.'), findsOneWidget);
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      }
+    }
+    expect(client.installationChanges.value, 1);
+    expect(client.commercialActivationChanges.value, 1);
+    expect(client.activationCalls, 0);
+    expect(find.text('Activated on this Mac'), findsOneWidget);
+    expect(find.text('Add this Mac again'), findsNothing);
+    expect(hosted.prompts, 1);
+    // Cancelling verification leaves an explicit retry without another seat.
+    final verify = find.text('Set up Mac connections');
+    await tester.ensureVisible(verify);
+    await tester.tap(verify);
+    await tester.pumpAndSettle();
+    expect(hosted.prompts, 2);
+    expect(client.requests, hasLength(2));
+    expect(find.text('This Mac is ready to connect.'), findsOneWidget);
   });
 
   testWidgets('catalog failure shows Retry without fabricated prices', (

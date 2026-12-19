@@ -11,6 +11,7 @@ import 'widgets/chat_link_scope.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -1266,6 +1267,7 @@ class DitchRuntimeClient
 
   final RuntimeTransport _transport;
   final commercialActivationChanges = ValueNotifier<int>(0);
+  final installationChanges = ValueNotifier<int>(0);
   bool? _supportsTerminalIo;
 
   String get socketPath => _transport.socketPath;
@@ -1902,8 +1904,37 @@ class DitchRuntimeClient
   Future<Map<String, dynamic>> redeemCommercialLicense(
     String licenseKey,
   ) async {
+    return submitLicense(licenseKey, null, false);
+  }
+
+  Future<Map<String, dynamic>> reenrollRemovedMac(String licenseKey) async {
     final response = await request({
-      'RedeemCommercialLicense': {'license_key': licenseKey},
+      'ReenrollRemovedMac': {'license_key': licenseKey},
+    });
+    final result = (response['CommercialEntitlement'] as Map)
+        .cast<String, dynamic>();
+    installationChanges.value++;
+    commercialActivationChanges.value++;
+    return result;
+  }
+
+  Future<Map<String, dynamic>> submitLicense(
+    String licenseKey,
+    int? generation,
+    bool recover,
+  ) async {
+    final random = Random.secure();
+    final bytes = List.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final response = await request({
+      'RedeemCommercialLicense': {
+        'license_key': licenseKey,
+        'operation_id': '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}',
+        if (generation != null) 'expected_authority_generation': generation,
+        if (recover) 'enable_disabled': true,
+      },
     });
     commercialActivationChanges.value++;
     return (response['CommercialEntitlement'] as Map).cast<String, dynamic>();
@@ -7074,6 +7105,11 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
     }
   }
 
+  bool _removedMac = false;
+  bool _addingAgain = false;
+
+  bool get _disabledMac => _entitlement?['installation']?['machine_state'] == 'disabled';
+
   bool get _macActivated {
     final installation = _entitlement?['installation'];
     if (installation is Map) {
@@ -7103,6 +7139,8 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
         _loading = true;
         _catalogError = null;
         _entitlementError = null;
+        _removedMac = false;
+        _addingAgain = false;
         _actionError = null;
         _installationStatus = null;
       });
@@ -7127,7 +7165,11 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
       entitlement = await widget.client.commercialEntitlement();
     } on Object catch (error) {
       debugPrint('Commercial entitlement unavailable: $error');
-      _entitlementError = 'Commercial status is temporarily unavailable.';
+      _removedMac = runtime?.edition == 'commercial' &&
+          error is DitchRuntimeException && error.code == 'machine_removed';
+      if (!_removedMac) {
+        _entitlementError = 'Commercial status is temporarily unavailable.';
+      }
     }
     if (mounted) {
       setState(() {
@@ -7383,6 +7425,7 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
 
   Future<void> _completeCommercialActivation({
     bool automaticRetry = false,
+    bool verifyAfterActivation = false,
   }) async {
     if (!automaticRetry) _stopDeferredInstallRetry();
     if (mounted) {
@@ -7425,7 +7468,12 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
           _confirmedMacActivation = true;
           _installationStatus = null;
         });
-        unawaited(_refreshMacVerification());
+        if (verifyAfterActivation && widget.hostedProjects != null) {
+          setState(() => _offerMacVerification = true);
+          await _verifyMacForConnections();
+        } else {
+          unawaited(_refreshMacVerification());
+        }
         return;
       }
       if (runtime.edition != 'community') {
@@ -7471,18 +7519,30 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
 
   Future<void> _activateLicense() async {
     final rawKey = _licenseController.text.trim();
-    if (rawKey.isEmpty) return;
+    if (_busy || rawKey.isEmpty) return;
     setState(() {
       _busy = true;
       _actionError = null;
     });
     _licenseController.clear();
     try {
-      final entitlement = await widget.client.redeemCommercialLicense(rawKey);
+      final generation = _entitlement?['installation']?['authority_generation'] as int?;
+      final rejoining = _removedMac && _addingAgain;
+      final entitlement = rejoining
+          ? await widget.client.reenrollRemovedMac(rawKey)
+          : generation == null
+          ? await widget.client.redeemCommercialLicense(rawKey)
+          : await widget.client.submitLicense(rawKey, generation, _disabledMac);
       if (!mounted) return;
       setState(() {
         _busy = false;
         _entitlement = entitlement;
+        if (rejoining) {
+          _removedMac = false;
+          _addingAgain = false;
+          _entitlementError = null;
+          _catalogError = null;
+        }
       });
       if (entitlement['installation'] is Map && !_macActivated) {
         setState(
@@ -7490,7 +7550,7 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
               'This Mac is no longer activated. Review its current status before retrying.',
         );
       } else if (entitlement['active'] == true) {
-        await _completeCommercialActivation();
+        await _completeCommercialActivation(verifyAfterActivation: rejoining);
       } else {
         setState(
           () => _actionError =
@@ -7501,14 +7561,29 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
       if (mounted) {
         setState(() {
           _busy = false;
+          if (error is DitchRuntimeException &&
+              error.code == 'machine_removed' &&
+              _installedRuntime?.edition == 'commercial') {
+            _removedMac = true;
+            _addingAgain = false;
+            _entitlement = null;
+          }
           _actionError = switch (error) {
             DitchRuntimeException(code: 'mac_slot_unavailable', :final message)
                 when message.startsWith('No Mac slots available.') =>
               message,
             DitchRuntimeException(code: 'license_invalid') =>
               'This license key could not be verified.',
+            DitchRuntimeException(code: 'machine_removed') =>
+              _removedMac
+                  ? 'This installation was removed. Choose Add this Mac again.'
+                  : 'Open License & Plans in Ditch Commercial to add this Mac again.',
+            DitchRuntimeException(code: 'replacement_key_required') =>
+              'Use the replacement owner key to add this Mac.',
             DitchRuntimeException(code: 'owner_conflict') =>
               'This Mac belongs to another licensed setup.',
+            DitchRuntimeException(code: 'authority_changed' || 'operation_conflict') =>
+              'This activation changed. Reopen License & Plans to check this Mac.',
             DitchRuntimeException(code: 'license_first_mac_required') =>
               'Activate this license on its designated first Mac, or contact your license administrator.',
             DitchRuntimeException(
@@ -7840,7 +7915,30 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
               ],
               if (_loading)
                 const Center(child: CircularProgressIndicator())
-              else if (_entitlementError != null) ...[
+              else if (_removedMac) ...[
+                Text(
+                  'This Mac was removed from your setup.',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Your local projects and conversations are still here. '
+                  'Adding this Mac again uses a free slot and creates a new '
+                  'installation. Verify it again and reconnect your devices. '
+                  'You may need to reconnect GitHub.',
+                ),
+                if (!_addingAgain)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton(
+                      onPressed: _busy ? null : () => setState(() {
+                        _addingAgain = true;
+                        _actionError = null;
+                      }),
+                      child: const Text('Add this Mac again'),
+                    ),
+                  ),
+              ] else if (_entitlementError != null) ...[
                 Text(_entitlementError!),
                 const SizedBox(height: 8),
                 Align(
@@ -7863,7 +7961,9 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
                     '${entitlement?['mac_slots'] ?? 0} Mac slots · ${entitlement?['iphone_slots'] ?? 0} iPhone slots',
                   ),
                   const SizedBox(height: 12),
-                  if (_installedRuntime?.edition == 'commercial' &&
+                  if (_disabledMac)
+                    const Text('This Mac is disabled. Enable it from Mac settings or use your license below.')
+                  else if (_installedRuntime?.edition == 'commercial' &&
                       _macActivated)
                     const Text(
                       'Activated on this Mac',
@@ -7947,10 +8047,13 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
                 const SizedBox(height: 8),
                 const Text('Finishing upgrade…'),
               ],
-              if (!active) ...[
+              if (!_loading &&
+                  (_removedMac ? _addingAgain : !active || _disabledMac)) ...[
                 const Divider(height: 28),
                 Text(
-                  'Already purchased?',
+                  _addingAgain
+                      ? 'Enter your current license key. If the owner key was replaced, use the new key.'
+                      : 'Already purchased?',
                   style: Theme.of(context).textTheme.titleSmall,
                 ),
                 const SizedBox(height: 8),
@@ -7974,7 +8077,13 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
                     OutlinedButton(
                       key: const Key('activate-commercial-license'),
                       onPressed: _busy ? null : _activateLicense,
-                      child: const Text('Activate'),
+                      child: Text(
+                        _addingAgain
+                            ? 'Add Mac'
+                            : _disabledMac
+                            ? 'Enable and activate'
+                            : 'Activate',
+                      ),
                     ),
                   ],
                 ),
@@ -8011,7 +8120,7 @@ class _CommercialUpgradeDialogState extends State<CommercialUpgradeDialog> {
                 const SizedBox(height: 10),
                 SelectableText(
                   _installationStatus!,
-                  key: const Key('commercial-installation-status'),
+                  key: const Key('commercial-installation-message'),
                 ),
               ],
               const SizedBox(height: 14),

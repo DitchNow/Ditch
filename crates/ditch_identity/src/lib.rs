@@ -220,10 +220,59 @@ impl MacOsIdentityStore {
         }
     }
 
-    fn load_keychain(&self) -> Result<Option<InstallationIdentity>, IdentityError> {
+    // One candidate per predecessor. Keep the primary until the caller has
+    // verified activation and retired the previous installation's grants.
+    pub fn stage_replacement(previous: Uuid) -> Result<InstallationIdentity, IdentityError> {
+        Self::require_primary(previous)?;
+        let account = format!("replacement-{previous}");
+        if let Some(candidate) = Self::load_account(&account)? {
+            return Ok(candidate);
+        }
+        let candidate = InstallationIdentity::generate();
+        Self::save_account(&account, &candidate)?;
+        Ok(candidate)
+    }
+
+    /// Discard only a candidate whose own registration has been revoked.
+    pub fn discard_revoked_replacement(previous: Uuid, revoked: Uuid) -> Result<(), IdentityError> {
+        Self::require_primary(previous)?;
+        let account = format!("replacement-{previous}");
+        if Self::load_account(&account)?.is_none_or(|id| id.installation_id() != revoked) {
+            return Err(IdentityError::InvalidData);
+        }
+        security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &account)
+            .map_err(|error| IdentityError::Keychain(error.to_string()))
+    }
+
+    pub fn commit_replacement(
+        previous: Uuid,
+        candidate: &InstallationIdentity,
+    ) -> Result<(), IdentityError> {
+        let account = format!("replacement-{previous}");
+        let stored = Self::load_account(&account)?.ok_or(IdentityError::InvalidData)?;
+        if candidate.installation_id() == previous
+            || stored.summary() != candidate.summary()
+            || stored.agreement_public_key() != candidate.agreement_public_key()
+        {
+            return Err(IdentityError::InvalidData);
+        }
+        Self::require_primary(previous)?;
+        Self::save_account(KEYCHAIN_ACCOUNT, candidate)?;
+        let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &account);
+        Ok(())
+    }
+
+    fn require_primary(previous: Uuid) -> Result<(), IdentityError> {
+        match Self::load_account(KEYCHAIN_ACCOUNT)? {
+            Some(identity) if identity.installation_id() == previous => Ok(()),
+            _ => Err(IdentityError::InvalidData),
+        }
+    }
+
+    fn load_account(account: &str) -> Result<Option<InstallationIdentity>, IdentityError> {
         match security_framework::passwords::get_generic_password(
             KEYCHAIN_SERVICE,
-            KEYCHAIN_ACCOUNT,
+            account,
         ) {
             Ok(bytes) => serde_json::from_slice::<StoredIdentity>(&bytes)
                 .map_err(IdentityError::Serialization)
@@ -234,15 +283,15 @@ impl MacOsIdentityStore {
         }
     }
 
-    fn save_keychain(&self, identity: &InstallationIdentity) -> Result<(), IdentityError> {
+    fn save_account(account: &str, identity: &InstallationIdentity) -> Result<(), IdentityError> {
         let bytes = serde_json::to_vec(&identity.stored())?;
         security_framework::passwords::set_generic_password(
             KEYCHAIN_SERVICE,
-            KEYCHAIN_ACCOUNT,
+            account,
             &bytes,
         )
         .map_err(|error| IdentityError::Keychain(error.to_string()))?;
-        let persisted = self.load_keychain()?.ok_or_else(|| {
+        let persisted = Self::load_account(account)?.ok_or_else(|| {
             IdentityError::Keychain("saved identity could not be read back".to_owned())
         })?;
         if persisted.summary() != identity.summary()
@@ -259,7 +308,7 @@ impl MacOsIdentityStore {
 #[cfg(target_os = "macos")]
 impl IdentityStore for MacOsIdentityStore {
     fn load_or_create(&self) -> Result<InstallationIdentity, IdentityError> {
-        if let Some(identity) = self.load_keychain()? {
+        if let Some(identity) = Self::load_account(KEYCHAIN_ACCOUNT)? {
             return Ok(identity);
         }
         let identity = if self.legacy_path.exists() {
@@ -267,7 +316,7 @@ impl IdentityStore for MacOsIdentityStore {
         } else {
             InstallationIdentity::generate()
         };
-        self.save_keychain(&identity)?;
+        Self::save_account(KEYCHAIN_ACCOUNT, &identity)?;
         match fs::remove_file(&self.legacy_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
