@@ -6180,6 +6180,9 @@ fn apply_commercial_activation(
     }
 }
 
+static ACTIVATION: Mutex<()> = Mutex::new(());
+const PENDING_LICENSE: &str = "commercial_pending_license_activation";
+
 fn activate_commercial_license(
     state: Arc<Mutex<RuntimeState>>,
     key: &LicenseKey,
@@ -6188,10 +6191,28 @@ fn activate_commercial_license(
     enable_disabled: bool,
 ) -> ServerResponse {
     // License submissions are serialized independently of normal runtime work.
-    static ACTIVATION: Mutex<()> = Mutex::new(());
     let Ok(_activation) = ACTIVATION.try_lock() else {
         return protocol_error("commercial_activation_pending", "License activation is already in progress.");
     };
+    let identity = state.lock().unwrap().installation_identity.clone();
+    submit_commercial_license(&state, &identity, key, operation_id, expected_generation,
+        enable_disabled, PENDING_LICENSE, |entitlement| {
+            finish_commercial_license(Arc::clone(&state), entitlement, PENDING_LICENSE)
+        })
+}
+
+// The caller holds ACTIVATION across identity selection, receipt lookup and commit.
+#[allow(clippy::too_many_arguments)]
+fn submit_commercial_license(
+    state: &Arc<Mutex<RuntimeState>>,
+    identity: &InstallationIdentity,
+    key: &LicenseKey,
+    operation_id: Option<Uuid>,
+    expected_generation: Option<u64>,
+    enable_disabled: bool,
+    setting: &str,
+    finish: impl FnOnce(ditch_upgrade::EntitlementSummary) -> ServerResponse,
+) -> ServerResponse {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Pending {
         operation: Uuid,
@@ -6202,16 +6223,15 @@ fn activate_commercial_license(
         #[serde(default)]
         enable_disabled: bool,
     }
-    const SETTING: &str = "commercial_pending_license_activation";
-    let (identity, saved) = {
+    let saved = {
         let runtime = state.lock().unwrap();
         if runtime.remote_runtime {
             return protocol_error("wrong_execution_target", "Activate Commercial on the Mac.");
         }
-        let Ok(saved) = runtime.store.setting(SETTING) else {
+        let Ok(saved) = runtime.store.setting(setting) else {
             return protocol_error("commercial_activation_failed", "Could not read the pending activation.");
         };
-        (runtime.installation_identity.clone(), saved)
+        saved
     };
     let backend = match HttpUpgradeBackend::official() {
         Ok(backend) => backend,
@@ -6225,24 +6245,24 @@ fn activate_commercial_license(
             || pending.origin.as_deref().is_some_and(|origin| origin != ditch_upgrade::CONFIGURED_UPGRADE_API_ORIGIN) {
             return protocol_error("commercial_activation_failed", "The pending activation belongs to another installation.");
         }
-        match backend.license_operation(&identity, pending.operation) {
-            Ok(entitlement) => return finish_commercial_license(state, entitlement, SETTING),
+        match backend.license_operation(identity, pending.operation) {
+            Ok(entitlement) => return finish(entitlement),
             Err(UpgradeError::Relay { code, .. }) if code == "operation_unknown" => {
                 if pending.enable_disabled != enable_disabled || expected_generation.is_some_and(|g| g != pending.generation) {
-                    let _ = state.lock().unwrap().store.set_setting(SETTING, "");
+                    let _ = state.lock().unwrap().store.set_setting(setting, "");
                     return protocol_error("authority_changed", "Reload License & Plans before retrying.");
                 }
                 pending
             }
             Err(error) => {
                 if matches!(&error, UpgradeError::Relay { code, .. } if code == "authority_changed") {
-                    let _ = state.lock().unwrap().store.set_setting(SETTING, "");
+                    let _ = state.lock().unwrap().store.set_setting(setting, "");
                 }
                 return commercial_activation_error(error);
             }
         }
     } else {
-        let installation = match backend.commercial_installation(&identity) {
+        let installation = match backend.commercial_installation(identity) {
             Ok(current) => current,
             Err(error) => return commercial_activation_error(error),
         };
@@ -6258,24 +6278,24 @@ fn activate_commercial_license(
             generation: installation.authority_generation,
         };
         let saved = serde_json::to_string(&pending).expect("pending activation serializes");
-        if state.lock().unwrap().store.set_setting(SETTING, &saved).is_err() {
+        if state.lock().unwrap().store.set_setting(setting, &saved).is_err() {
             return protocol_error("commercial_activation_failed", "Could not save the pending activation.");
         }
         pending
     };
-    match backend.activate_license_with_recovery(&identity, pending.operation, pending.generation, key, pending.enable_disabled) {
-        Ok(entitlement) => finish_commercial_license(state, entitlement, SETTING),
+    match backend.activate_license_with_recovery(identity, pending.operation, pending.generation, key, pending.enable_disabled) {
+        Ok(entitlement) => finish(entitlement),
         Err(error) => {
             if matches!(&error, UpgradeError::Network(_) | UpgradeError::InvalidResponse(_))
-                && let Ok(entitlement) = backend.license_operation(&identity, pending.operation)
+                && let Ok(entitlement) = backend.license_operation(identity, pending.operation)
             {
-                return finish_commercial_license(state, entitlement, SETTING);
+                return finish(entitlement);
             }
             if matches!(&error, UpgradeError::Relay { code, .. }
                 if matches!(code.as_str(), "machine_removed" | "replacement_key_required" | "license_invalid" | "commercial_required" | "owner_conflict" |
                     "mac_slot_unavailable" | "authority_changed" | "license_first_mac_required" | "operation_conflict"))
             {
-                let _ = state.lock().unwrap().store.set_setting(SETTING, "");
+                let _ = state.lock().unwrap().store.set_setting(setting, "");
             }
             commercial_activation_error(error)
         }
