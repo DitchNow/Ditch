@@ -16,6 +16,7 @@ pub struct Client {
     pub writer: Option<Arc<Mutex<ChildStdin>>>,
     pub graceful: bool,
     pub incoming: Option<mpsc::Receiver<io::Result<String>>>,
+    pub server_agent: String,
     next_id: u64,
 }
 impl Client {
@@ -69,6 +70,7 @@ impl Client {
             writer: Some(writer),
             graceful: false,
             incoming: Some(rx),
+            server_agent: String::new(),
             next_id: 0,
         };
         if let Some(callback) = on_spawn {
@@ -88,7 +90,8 @@ impl Client {
                 }
             }
         });
-        client.call("initialize", json!({"clientInfo":{"name":"the_ditch","title":"Ditch","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))?;
+        let info = client.call("initialize", json!({"clientInfo":{"name":"the_ditch","title":"Ditch","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))?;
+        client.server_agent = info["userAgent"].as_str().unwrap_or_default().into();
         client.send(&json!({"method":"initialized","params":{}}))?;
         Ok(client)
     }
@@ -354,6 +357,7 @@ mod hardening_tests {
             writer: Some(Arc::new(Mutex::new(writer))),
             graceful: false,
             incoming: Some(rx),
+            server_agent: String::new(),
             next_id: 0,
         };
         let error = client

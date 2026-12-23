@@ -304,7 +304,24 @@ fn verify_oss_thread_binding(result: &Value, provider: &str, model: &str) -> io:
     Ok(())
 }
 
+type Orientation = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// A read-only extension scoped to one native turn. No ambient tools in Community.
+#[derive(Clone)]
+pub struct TurnTool {
+    pub declaration: Value,
+    pub orient: Orientation,
+    pub query: Arc<dyn Fn(Value) -> Option<String> + Send + Sync>,
+    pub authorized: Arc<dyn Fn(bool) -> bool + Send + Sync>,
+    pub delivered: Arc<dyn Fn(bool, bool) + Send + Sync>,
+}
+
+#[cfg(test)]
 pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<SpawnedTurn> {
+    spawn_turn_with_tool(None, launch, events)
+}
+
+pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, events: Sender<Event>) -> io::Result<SpawnedTurn> {
     let desktop = if launch.inference_provider.is_some()
         && launch.execution_profile.approval == ditch_core::AgentApprovalPreset::FullAccess
         && !launch.remote && !launch.restricted {
@@ -485,6 +502,12 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
         thread_params["config"]["web_search"] = json!("disabled");
         thread_params["config"]["tools"]["web_search"] = json!(false);
     }
+    if !client.server_agent.split_whitespace().any(|v| v.ends_with("/0.179.0")) {
+        tool = None;
+    }
+    if launch.resume_thread.is_none() && let Some(t) = &tool {
+        thread_params["dynamicTools"] = json!([t.declaration]);
+    }
     let method = if let Some(thread_id) = launch.resume_thread {
         thread_params["threadId"] = json!(thread_id);
         "thread/resume"
@@ -572,7 +595,7 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
     let reader_writer = Arc::downgrade(&writer);
     let reader_pending = Arc::clone(&pending);
     let reader_ids = Arc::clone(&active_ids);
-    let prompt = launch.prompt.to_owned();
+    let mut prompt = launch.prompt.to_owned();
     let cwd = launch.cwd.to_path_buf();
     let model = launch.execution_profile.model.clone();
     let effort = launch.execution_profile.reasoning_effort.clone();
@@ -584,6 +607,10 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
         let mut thread_id: Option<String> = None;
         let mut deadline = Instant::now() + STARTUP_TIMEOUT;
         let mut gate = TurnEventGate::default();
+        let mut calls = std::collections::HashSet::new();
+        let mut destination_ok = false;
+        let mut attached = false;
+        let mut closed = false;
         loop {
             if reader_pending
                 .lock()
@@ -633,12 +660,64 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                 line
             };
             if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if value["method"] == "item/tool/call" && !value["id"].is_null() {
+                    let p = &value["params"];
+                    let call = p["callId"].as_str().unwrap_or("");
+                    let allowed = !closed && destination_ok && !call.is_empty() && call.len() <= 128
+                        && calls.len() < 8 && line.len() <= 8192
+                        && p["namespace"].is_null()
+                        && gate.thread.is_some() && gate.turn.is_some()
+                        && p["threadId"].as_str() == gate.thread.as_deref()
+                        && p["turnId"].as_str() == gate.turn.as_deref()
+                        && tool.as_ref().is_some_and(|t| p["tool"] == t.declaration["name"]);
+                    if allowed && !calls.insert(call.to_string()) { continue; }
+                    let callback = tool.clone().filter(|_| allowed);
+                    let writer = reader_writer.clone();
+                    let active = reader_ids.clone();
+                    let expected = (gate.thread.clone(), gate.turn.clone());
+                    let respond = move || {
+                        let start = Instant::now();
+                        let result = callback.as_ref().and_then(|t| (t.query)(value["params"]["arguments"].clone()))
+                            .filter(|_|start.elapsed() < Duration::from_secs(5));
+                        if allowed &&
+                            !active.lock().unwrap().as_ref().is_some_and(|(thread,turn)| expected.0.as_ref()==Some(thread) && expected.1.as_ref()==Some(turn)) {return;}
+                        if let Some(w) = writer.upgrade() {
+                            let result = result.filter(|_|callback.as_ref().is_some_and(|t|(t.authorized)(true)));
+                            let payload = if value["params"]["supportedResultFormat"] == "structuredContent" {
+                                match result.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()) {
+                                    Some(data) => json!({"success":true,"structuredContent":data}),
+                                    None => json!({"success":false,"errorMessage":"Unavailable for this turn"}),
+                                }
+                            } else {
+                                json!({"success":result.is_some(),"contentItems":[{"type":"inputText",
+                                    "text":result.as_deref().unwrap_or("Unavailable for this turn")}]})
+                            };
+                            let sent=write_message(&w, &json!({"id":value["id"],"result":payload})).is_ok();
+                            if let Some(t)=callback { (t.delivered)(true,sent && result.is_some()); }
+                        }
+                    };
+                    if allowed { std::thread::spawn(respond); } else { respond(); }
+                    continue;
+                }
                 if !gate.accept(&value) {
                     continue;
                 }
                 if value.get("method").is_none()
                     && value.get("id").and_then(Value::as_str) == Some(THREAD_ID)
                 {
+                    destination_ok = value.pointer("/result/thread/modelProvider")
+                        .or_else(||value.pointer("/result/modelProvider")).and_then(Value::as_str)==Some("openai");
+                    if destination_ok && let Some(t) = &tool {
+                        let query=t.orient.clone();
+                        let original=prompt.clone();
+                        let (tx,rx)=mpsc::sync_channel(1);
+                        std::thread::spawn(move || { let _=tx.send(query(&original)); });
+                        if let Ok(Some(updated))=rx.recv_timeout(Duration::from_millis(850))
+                            && (t.authorized)(false) {
+                            prompt = updated;
+                            attached = true;
+                        }
+                    }
                     thread_id = value
                         .pointer("/result/thread/id")
                         .and_then(Value::as_str)
@@ -656,6 +735,10 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                 ) {
                     *reader_ids.lock().unwrap() = Some((thread.clone(), turn.to_owned()));
                     if let Some(desktop) = &desktop { desktop.bind_turn(turn); }
+                }
+                if value["method"]=="turn/completed" || value["id"]=="ditch:interrupt" {
+                    closed=true;
+                    *reader_ids.lock().unwrap()=None;
                 }
                 if value.get("method").is_none()
                     && value.get("id").and_then(Value::as_str) == Some("ditch:interrupt")
@@ -700,8 +783,10 @@ pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<Spawn
                 &sandbox_policy,
                 &skills,
                 oss_policy.as_ref(),
+                if attached { tool.as_ref() } else { None },
             );
         }
+        *reader_ids.lock().unwrap()=None;
         if let Some(desktop) = &desktop { desktop.drain(); }
         let _ = reader_events.send(Event::OutputClosed);
     });
@@ -815,7 +900,7 @@ fn handle_line(
     skills: &[ditch_core::SkillBinding],
 ) {
     handle_line_with_policy(line, writer, pending, events, project_id, agent_id,
-        cwd, prompt, model, effort, approval_policy, sandbox_policy, skills, None);
+        cwd, prompt, model, effort, approval_policy, sandbox_policy, skills, None, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -834,6 +919,7 @@ fn handle_line_with_policy(
     sandbox_policy: &Value,
     skills: &[ditch_core::SkillBinding],
     oss_policy: Option<&crate::oss_tool_policy::OssToolPolicy>,
+    attachment: Option<&TurnTool>,
 ) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         let text = line.trim();
@@ -915,10 +1001,16 @@ fn handle_line_with_policy(
             params["effort"] = Value::String(effort.to_owned());
         }
         if let Some(policy) = oss_policy { policy.apply_turn(&mut params); }
-        if let Err(error) = write_message(
+        if attachment.is_some_and(|t|!(t.authorized)(false)) {
+            let _=events.send(Event::Failed("Context access changed before send. Review the session.".into()));
+            return;
+        }
+        let written = write_message(
             &writer,
             &json!({"id": TURN_ID, "method": "turn/start", "params": params}),
-        ) {
+        );
+        if let Some(t)=attachment { (t.delivered)(false,written.is_ok()); }
+        if let Err(error) = written {
             let _ = events.send(Event::Failed(format!(
                 "Failed to start Codex App Server turn: {error}"
             )));

@@ -1,6 +1,19 @@
 // Shared local/SSH adapter for Codex App Server, using the runtime
 // durable agent state, approval controls, and event helpers.
 
+/// Runtime-only input. A caller that has already composed project context
+/// suppresses both optional contributions. No client-supplied flag or marker.
+pub(crate) struct TurnInput {
+    pub(crate) prompt: String,
+    pub(crate) supplied_context: Option<String>,
+}
+
+impl From<String> for TurnInput {
+    fn from(prompt: String) -> Self {
+        Self { prompt, supplied_context: None }
+    }
+}
+
 fn start_app_server_session(
     state: Arc<Mutex<RuntimeState>>,
     project_id: ProjectId,
@@ -43,11 +56,12 @@ fn start_remote_app_server_session_linked(
     project_name: String,
     project_root: String,
     resume_thread: Option<String>,
-    prompt: String,
+    input: impl Into<TurnInput>,
     execution_profile: AgentExecutionProfile,
     binding: Option<(TaskId, AgentId)>,
     turn_options: ditch_core::tool_integrations::TurnOptions,
 ) -> ServerResponse {
+    let TurnInput { prompt, supplied_context } = input.into();
     let project = {
         let state = state
             .lock()
@@ -220,7 +234,13 @@ fn start_remote_app_server_session_linked(
             format!("Ditch desktop setup failed: {reason}. No model turn was started.")),
     };
     let desktop = desktop_setup.lease();
-    let spawned = match codex_app_server::spawn_turn(
+    let turn_tool = if supplied_context.is_some() || remote || restricted || binding.is_some() || inference_provider.is_some() {
+        None
+    } else {
+        edition::turn_tool(&state, project.id, &project.root, run.id, run_id)
+    };
+    let spawned = match codex_app_server::spawn_turn_with_tool(
+        turn_tool,
         codex_app_server::Launch {
             desktop_setup: Some(&desktop_setup),
             inference_provider: inference_provider.as_ref(),
@@ -233,7 +253,8 @@ fn start_remote_app_server_session_linked(
             cwd: &project.root,
             project_id: project.id,
             agent_id: run.id,
-            prompt: edition::turn_context(&state, project.id, &project.root, &prompt)
+            prompt: supplied_context.map(|data| format!("{prompt}\n{data}"))
+                .or_else(|| edition::turn_context(&state, project.id, &project.root, &prompt))
                 .as_deref().unwrap_or(&prompt),
             resume_thread: resume_thread.as_deref(),
             execution_profile: &execution_profile,
@@ -339,10 +360,11 @@ fn prompt_app_server_agent(
 fn prompt_app_server_agent_with_options(
     state: Arc<Mutex<RuntimeState>>,
     agent_id: AgentId,
-    prompt: String,
+    input: impl Into<TurnInput>,
     execution_profile: AgentExecutionProfile,
     turn_options: ditch_core::tool_integrations::TurnOptions,
 ) -> ServerResponse {
+    let TurnInput { prompt, supplied_context } = input.into();
     let mut execution_profile = execution_profile;
     {
         let guard = state.lock().unwrap();
@@ -476,7 +498,13 @@ fn prompt_app_server_agent_with_options(
         }
     };
     let desktop = desktop_setup.lease();
-    let spawned = match codex_app_server::spawn_turn(
+    let turn_tool = if supplied_context.is_some() || remote || restricted || is_worker || inference_provider.is_some() {
+        None
+    } else {
+        edition::turn_tool(&state, project_id, &project_root, agent_id, run_id)
+    };
+    let spawned = match codex_app_server::spawn_turn_with_tool(
+        turn_tool,
         codex_app_server::Launch {
             desktop_setup: Some(&desktop_setup),
             inference_provider: inference_provider.as_ref(),
@@ -489,7 +517,8 @@ fn prompt_app_server_agent_with_options(
             cwd: &project_root,
             project_id,
             agent_id,
-            prompt: edition::turn_context(&state, project_id, &project_root, &prompt)
+            prompt: supplied_context.map(|data| format!("{prompt}\n{data}"))
+                .or_else(|| edition::turn_context(&state, project_id, &project_root, &prompt))
                 .as_deref().unwrap_or(&prompt),
             resume_thread: Some(&thread_id),
             execution_profile: &execution_profile,

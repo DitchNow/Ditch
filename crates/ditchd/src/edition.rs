@@ -17,6 +17,16 @@ pub fn turn_context(
     None
 }
 
+pub fn turn_tool(
+    _state: &Arc<Mutex<RuntimeState>>,
+    _project: ditch_core::ProjectId,
+    _root: &std::path::Path,
+    _agent: ditch_core::AgentId,
+    _run: uuid::Uuid,
+) -> Option<super::codex_app_server::TurnTool> {
+    None
+}
+
 impl State {
     pub fn new() -> Self {
         Self
