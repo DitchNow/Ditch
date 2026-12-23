@@ -249,8 +249,10 @@ fn acceptance_request_inner(
             .filter(|t| t.project_id == project.id)
             .cloned()
             .ok_or("Task not found")?;
-        if let Some(revision) = expected {
-            task.check_revision(revision).map_err(|e| e.to_string())?;
+        if let Some(revision) = expected
+            && let Err(error) = task.check_revision(revision)
+        {
+            return Ok(TaskResponse::Error(error));
         }
         if matches!(request.operation, TaskOperation::CancelLoop { .. }) {
             let (owner, response) = {
@@ -429,12 +431,14 @@ fn acceptance_request_inner(
         let response = TaskResponse::Changed(next.clone());
         {
             let mut locked = state.lock().unwrap();
-            locked
+            if let Err(error) = locked
                 .tasks
                 .get(&id)
                 .ok_or("Task disappeared")?
                 .check_revision(task.revision)
-                .map_err(|e| e.to_string())?;
+            {
+                return Ok(TaskResponse::Error(error));
+            }
             let changes = vec![(next.clone(), audit)];
             locked
                 .store

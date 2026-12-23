@@ -386,6 +386,9 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
   @override
   Widget build(BuildContext context) {
     final state = controller.value;
+    final showBoard =
+        (showUnfinishedFeatureControls || showGitHubBoardControls) &&
+        widget.onOpenBoard != null;
     final summaries = {
       for (final project in widget.projects)
         projectKey(project): widget.summaryForProject(project),
@@ -553,11 +556,8 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ...widget.editionNavigation,
                 if (widget.hostSelector != null) widget.hostSelector!,
-                if ((showUnfinishedFeatureControls ||
-                        showGitHubBoardControls) &&
-                    widget.onOpenBoard != null) ...[
+                if (showBoard)
                   ListTile(
                     dense: true,
                     selected: widget.boardSelected,
@@ -565,17 +565,19 @@ class _ProjectSidebarState extends State<ProjectSidebar> {
                     title: const Text('Board'),
                     onTap: widget.onOpenBoard,
                   ),
-                  if (showUnfinishedFeatureControls &&
-                      widget.onOpenSkills != null)
-                    ListTile(
-                      dense: true,
-                      selected: widget.skillsSelected,
-                      leading: const Icon(Icons.extension_outlined),
-                      title: const Text('Skills'),
-                      onTap: widget.onOpenSkills,
-                    ),
+                ...widget.editionNavigation,
+                if (showBoard &&
+                    showUnfinishedFeatureControls &&
+                    widget.onOpenSkills != null)
+                  ListTile(
+                    dense: true,
+                    selected: widget.skillsSelected,
+                    leading: const Icon(Icons.extension_outlined),
+                    title: const Text('Skills'),
+                    onTap: widget.onOpenSkills,
+                  ),
+                if (showBoard || widget.editionNavigation.isNotEmpty)
                   const SizedBox(height: 12),
-                ],
                 Row(
                   children: [
                     Expanded(

@@ -11,7 +11,7 @@ import 'package:the_ditch/data/project_models.dart';
 import 'package:the_ditch/design_system/ditch_theme.dart';
 import 'package:the_ditch/widgets/project_sidebar.dart';
 import 'package:the_ditch/main.dart'
-    show CommandCenterScreen, DitchRuntimeClient;
+    show AgentsSurface, CommandCenterScreen, DitchRuntimeClient;
 import 'package:the_ditch/data/runtime_models.dart';
 
 const local = DitchProject(id: 'local', name: 'Website', path: '/work/site');
@@ -102,6 +102,9 @@ Widget sidebar(
   List<DitchProject> shownProjects = projects,
   List<HostedProject> hostedProjects = const [],
   ValueChanged<HostedProject>? onSelectHosted,
+  Widget? hostSelector,
+  List<Widget> editionNavigation = const [],
+  VoidCallback? onOpenBoard,
 }) => MaterialApp(
   theme: dark ? DitchTheme.dark() : DitchTheme.light(),
   builder: (context, child) => MediaQuery(
@@ -112,6 +115,9 @@ Widget sidebar(
     body: Align(
       alignment: Alignment.topLeft,
       child: ProjectSidebar(
+        hostSelector: hostSelector,
+        editionNavigation: editionNavigation,
+        onOpenBoard: onOpenBoard,
         width: width,
         projects: shownProjects,
         hostedProjects: hostedProjects,
@@ -140,6 +146,52 @@ Widget sidebar(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('host selector leads Board, edition navigation and projects', (
+    tester,
+  ) async {
+    final controller = memoryController();
+    addTearDown(controller.dispose);
+    for (final board in [true, false]) {
+      await tester.pumpWidget(
+        sidebar(
+          controller,
+          hostSelector: const Text('Hosts'),
+          onOpenBoard: board ? () {} : null,
+          editionNavigation: const [Text('Workspace')],
+        ),
+      );
+      final items = [
+        find.text('Hosts'),
+        if (board) find.text('Board'),
+        find.text('Workspace'),
+        find.byKey(const Key('project-result-count')),
+      ];
+      for (var i = 1; i < items.length; i++) {
+        expect(
+          tester.getBottomLeft(items[i - 1]).dy,
+          lessThanOrEqualTo(tester.getTopLeft(items[i]).dy),
+        );
+      }
+    }
+  });
+
+  testWidgets('default edition has no extra project actions', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: CommandCenterScreen(
+          connectRuntimeOnStart: false,
+          initialProjects: [local],
+        ),
+      ),
+    );
+    expect(
+      tester.widget<AgentsSurface>(find.byType(AgentsSurface)).projectActions,
+      isEmpty,
+    );
+    expect(find.byTooltip('Open project board'), findsOneWidget);
+    expect(find.byKey(const Key('agents-new-agent-button')), findsOneWidget);
+  });
+
   testWidgets('hosted group membership is independent of identical local IDs', (
     tester,
   ) async {

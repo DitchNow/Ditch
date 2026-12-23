@@ -233,7 +233,8 @@ fn start_remote_app_server_session_linked(
             cwd: &project.root,
             project_id: project.id,
             agent_id: run.id,
-            prompt: &prompt,
+            prompt: edition::turn_context(&state, project.id, &project.root, &prompt)
+                .as_deref().unwrap_or(&prompt),
             resume_thread: resume_thread.as_deref(),
             execution_profile: &execution_profile,
             codex_home,
@@ -488,7 +489,8 @@ fn prompt_app_server_agent_with_options(
             cwd: &project_root,
             project_id,
             agent_id,
-            prompt: &prompt,
+            prompt: edition::turn_context(&state, project_id, &project_root, &prompt)
+                .as_deref().unwrap_or(&prompt),
             resume_thread: Some(&thread_id),
             execution_profile: &execution_profile,
             codex_home,

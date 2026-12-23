@@ -159,6 +159,23 @@ for line in sys.stdin:
             task.acceptance.attempts[1].id
         );
         assert!(state.lock().unwrap().writer_leases.is_empty());
+        let stale = request(
+            &state,
+            &task,
+            TaskOperation::Transition {
+                task_id: task.id,
+                expected_revision: task.revision - 1,
+                action: TaskAction::Accept,
+            },
+        );
+        assert!(matches!(
+            stale,
+            ServerResponse::TaskResponse(TaskResponse::Error(TaskError {
+                code: TaskErrorCode::RevisionConflict,
+                ..
+            }))
+        ), "{stale:?}");
+        assert_eq!(state.lock().unwrap().tasks[&task.id].revision, task.revision);
         let response = request(
             &state,
             &task,

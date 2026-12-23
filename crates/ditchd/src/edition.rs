@@ -8,6 +8,15 @@ pub const RUNTIME_EDITION: &str = "community";
 /// constructed because they are not dependencies of this repository.
 pub struct State;
 
+pub fn turn_context(
+    _state: &Arc<Mutex<RuntimeState>>,
+    _project: ditch_core::ProjectId,
+    _root: &std::path::Path,
+    _prompt: &str,
+) -> Option<String> {
+    None
+}
+
 impl State {
     pub fn new() -> Self {
         Self

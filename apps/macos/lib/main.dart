@@ -238,11 +238,19 @@ class EditionSettingsSection {
 @immutable
 class EditionWorkspace {
   const EditionWorkspace({
+    this.projectBuilder,
+    this.projectActionBuilder,
     required this.id,
     required this.navigationBuilder,
     required this.builder,
   });
   final String id;
+  final Widget Function(DitchRuntimeClient client, DitchProject project)?
+  projectBuilder;
+
+  /// Optional Agents header shortcut. Return null for unsupported projects.
+  final Widget? Function(DitchProject project, VoidCallback open)?
+  projectActionBuilder;
   final Widget Function(
     DitchRuntimeClient client,
     bool selected,
@@ -2090,6 +2098,15 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   }
 
   EditionWorkspace? _editionWorkspace;
+  void _openEditionWorkspace(EditionWorkspace workspace) {
+    setState(() {
+      _editionWorkspace = workspace;
+      _showBoard = false;
+      _showSkills = false;
+      _focusedAgentLocalId = null;
+    });
+  }
+
   bool _showBoard = false;
   bool _showSkills = false;
   String? _boardProjectId;
@@ -5782,6 +5799,15 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                 _minimumInspectorWidth,
                 _maximumInspectorWidth(constraints.maxWidth, showSidebar),
               );
+              final workspaces = <EditionWorkspace>[
+                if (widget.editionSurface
+                    case final EditionWorkspaceProvider edition)
+                  for (final item in edition.workspaces())
+                    if ((showUnfinishedFeatureControls ||
+                            item.id != 'ditchmaster') &&
+                        (item.projectBuilder == null || hostedProject == null))
+                      item,
+              ];
               final modelProjectId = _selectedProject.id;
               final agentsSurface = ChatLinkScope(
                 projectPath: _selectedProject.path,
@@ -5803,6 +5829,15 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                           )
                         : null,
                     child: AgentsSurface(
+                      projectActions: [
+                        for (final item in workspaces)
+                          if (item.projectActionBuilder?.call(
+                                _selectedProject,
+                                () => _openEditionWorkspace(item),
+                              )
+                              case final action?)
+                            action,
+                      ],
                       onOpenBoard: () => _openBoard(_selectedProject.id),
                       sessions: _visibleSessions,
                       expandedAgentLocalId: _expandedAgentLocalId,
@@ -6089,22 +6124,12 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                             ? null
                             : _selectedProjectKey,
                         editionNavigation: [
-                          if (widget.editionSurface is EditionWorkspaceProvider)
-                            for (final item
-                                in (widget.editionSurface
-                                        as EditionWorkspaceProvider)
-                                    .workspaces())
-                              if (showUnfinishedFeatureControls ||
-                                  item.id != 'ditchmaster')
-                                item.navigationBuilder(
-                                  _runtimeClient,
-                                  _editionWorkspace?.id == item.id,
-                                  () => setState(() {
-                                    _editionWorkspace = item;
-                                    _showBoard = false;
-                                    _showSkills = false;
-                                  }),
-                                ),
+                          for (final item in workspaces)
+                            item.navigationBuilder(
+                              _runtimeClient,
+                              _editionWorkspace?.id == item.id,
+                              () => _openEditionWorkspace(item),
+                            ),
                         ],
                         onOpenBoard: () => _openBoard(),
                         boardSelected: _showBoard,
@@ -6172,11 +6197,15 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                         children: [
                           if (hostedProject == null)
                             _editionWorkspace != null
-                                ? _editionWorkspace!.builder(
-                                    _runtimeClient,
-                                    _openBoard,
-                                    _openTaskAgent,
-                                  )
+                                ? _editionWorkspace!.projectBuilder != null &&
+                                          _selectedProjectOrNull != null
+                                      ? _editionWorkspace!.projectBuilder!(
+                                          _runtimeClient, _selectedProject)
+                                      : _editionWorkspace!.builder(
+                                          _runtimeClient,
+                                          _openBoard,
+                                          _openTaskAgent,
+                                        )
                                 : _showSkills
                                 ? SkillsDirectory(
                                     controller: _tasks.skills,
@@ -8742,11 +8771,13 @@ class AgentsSurface extends StatelessWidget {
     required this.onFocusAgent,
     required this.onToggleExpanded,
     this.onOpenBoard,
+    this.projectActions = const [],
     this.showTitle = true,
     super.key,
   });
 
   final VoidCallback? onOpenBoard;
+  final List<Widget> projectActions;
   final bool showTitle;
   final List<AgentSession> sessions;
   final String? expandedAgentLocalId;
@@ -8792,6 +8823,7 @@ class AgentsSurface extends StatelessWidget {
                     )
                   else
                     const Spacer(),
+                  ...projectActions,
                   if ((showUnfinishedFeatureControls ||
                           showGitHubBoardControls) &&
                       onOpenBoard != null)
