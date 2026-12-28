@@ -1,9 +1,22 @@
 part of 'main.dart';
 
+/// Optional, local-only preparation. A cancelled preview never invokes onSubmit.
+abstract interface class EditionComposerProvider {
+  Widget composerAction(BuildContext context, VoidCallback? preview);
+  Future<String?> prepareContext(
+    BuildContext context,
+    DitchRuntimeClient client,
+    String projectId,
+    String? agentId,
+    String prompt,
+  );
+}
+
 class AgentComposer extends StatefulWidget {
   const AgentComposer({
     required this.initialText,
     this.draft,
+    this.composerProvider,
     this.agentId,
     this.isRemote = false,
     required this.hasSession,
@@ -25,6 +38,7 @@ class AgentComposer extends StatefulWidget {
 
   final String initialText;
   final AgentPromptDraft? draft;
+  final EditionComposerProvider? composerProvider;
   final String? agentId;
   final bool isRemote;
   final AgentExecutionSettings? executionSettings;
@@ -198,7 +212,21 @@ class AgentComposerState extends State<AgentComposer> {
     return _dropQueue;
   }
 
-  Future<void> submit() async {
+  EditionComposerProvider? get _provider =>
+      widget.composerProvider ?? _scope?.composerProvider;
+  String? get _project => widget.projectId ?? _scope?.projectId;
+  DitchRuntimeClient? get _client =>
+      widget.runtimeClient ?? _scope?.runtimeClient;
+  bool get _eligible =>
+      !widget.isRemote &&
+      widget.draft != null &&
+      _client != null &&
+      _project != null &&
+      (!widget.hasSession || widget.agentId != null) &&
+      _settings.protocolValue['inference_endpoint_id'] == null;
+
+  Future<void> submit() => _submit(false);
+  Future<void> _submit(bool prepare) async {
     if (!widget.enabled ||
         !widget.submitEnabled ||
         widget.isWorking ||
@@ -262,6 +290,43 @@ class AgentComposerState extends State<AgentComposer> {
       final textRevision = _textRevision;
       submittedRevision = draft?.revision ?? 0;
       submittedAttachments = attachments;
+      if (prepare) {
+        final provider = _provider;
+        final project = _project;
+        final client = _client;
+        final agent = widget.agentId;
+        if (!mounted ||
+            !_eligible ||
+            provider == null ||
+            project == null ||
+            client == null ||
+            draft == null) {
+          return;
+        }
+        final ticket = await provider.prepareContext(
+          context,
+          client,
+          project,
+          agent,
+          prompt.trim(),
+        );
+        if (ticket == null ||
+            ticket.isEmpty ||
+            !current() ||
+            (await editor?.currentText() ?? _draftText) != nativeText ||
+            !current() ||
+            !_eligible ||
+            project != _project ||
+            agent != widget.agentId ||
+            client != _client ||
+            provider != _provider ||
+            revision != _attachmentRevision ||
+            textRevision != _textRevision ||
+            submittedRevision != draft.revision) {
+          return;
+        }
+        draft.requiredContext = ticket;
+      }
       accepted = await widget.onSubmit(prompt);
       bool sameComposer() =>
           mounted &&
@@ -376,6 +441,11 @@ class AgentComposerState extends State<AgentComposer> {
               builder: (context, _) => Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (_provider != null && _eligible)
+                    _provider!.composerAction(
+                      context,
+                      canSubmit && hasText ? () => _submit(true) : null,
+                    ),
                   if (_attachments.isNotEmpty) ...[
                     PromptAttachments(
                       attachments: _attachments,

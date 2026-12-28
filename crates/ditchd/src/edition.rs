@@ -91,3 +91,74 @@ pub fn authorize_client(
 ) -> Result<(), String> {
     Ok(())
 }
+
+pub fn required_turn(
+    _: Arc<Mutex<RuntimeState>>,
+    _: Option<ditch_core::ProjectId>,
+    _: Option<ditch_core::AgentId>,
+    _: String,
+    _: ditch_core::AgentExecutionProfile,
+    _: ditch_core::tool_integrations::TurnOptions,
+) -> ServerResponse {
+    protocol_error(
+        "context_unavailable",
+        "This runtime cannot supply required context.",
+    )
+}
+
+pub fn board_admit(_: &mut RuntimeState, _: &ditch_core::Task) -> Result<(), String> {
+    Ok(())
+}
+
+pub fn board_launch(_: &Arc<Mutex<RuntimeState>>, _: ditch_core::TaskId) -> Result<(), String> {
+    Ok(())
+}
+
+pub struct BoardReview;
+pub fn board_review(
+    _: &Arc<Mutex<RuntimeState>>,
+    _: &ditch_core::Task,
+) -> Result<BoardReview, String> {
+    Ok(BoardReview)
+}
+
+pub fn board_accept(
+    _: &mut RuntimeState,
+    _: &ditch_core::Task,
+    _: &BoardReview,
+) -> Result<(), String> {
+    Ok(())
+}
+
+// Notification only, after the task and audit were committed together.
+pub fn task_committed(
+    _: &mut RuntimeState,
+    _: &ditch_core::Task,
+    _: Option<&ditch_core::Task>,
+    _: &ditch_core::TaskAudit,
+) {
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    #[test]
+    fn required_context_without_provider_never_launches() {
+        let state = Arc::new(Mutex::new(crate::tests::test_runtime()));
+        let request = ClientRequest::StartCodexSession {
+            project_id: None,
+            project_name: "Unregistered".into(),
+            project_root: String::new(),
+            prompt: "Keep this draft".into(),
+            mode: ditch_core::CodexLaunchMode::Exec,
+            execution_profile: Default::default(),
+            turn_options: ditch_core::tool_integrations::TurnOptions {
+                required_context: Some(uuid::Uuid::new_v4()),
+                ..Default::default()
+            },
+        };
+        let response = crate::handle_request(request, state.clone());
+        assert!(matches!(response, ServerResponse::Error(e) if e.code=="context_unavailable"));
+        assert!(state.lock().unwrap().agents.is_empty());
+    }
+}

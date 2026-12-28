@@ -199,6 +199,11 @@ fn start_remote_app_server_session_linked(
         return protocol_error("skill_unavailable", error);
     }
     let extra_roots = selected_skill_roots(&execution_profile.skills);
+    if let Some((id, _)) = binding
+        && let Err(reason) = edition::board_launch(&state, id)
+    {
+        return protocol_error("task_precondition", reason);
+    }
     let run_id = Uuid::new_v4();
     let user_message = AgentChatMessage {
         agent_id: run.id,
@@ -487,7 +492,13 @@ fn prompt_app_server_agent_with_options(
     let restricted = edition::restricted_agent(&state.lock().unwrap(), agent_id);
     let protected_roots = {let s=state.lock().unwrap();let mut roots=vec![s.paths.data_dir.clone()];if let Some(home)=s.codex_home.clone().or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".codex"))){roots.push(home);}roots};
     let run_id = uuid::Uuid::new_v4();
-    let is_worker = state.lock().unwrap().agents.get(&agent_id).is_some_and(|a| a.run.task_id.is_some());
+    let task_id = state.lock().unwrap().agents.get(&agent_id).and_then(|a| a.run.task_id);
+    if let Some(id) = task_id
+        && let Err(reason) = edition::board_launch(&state, id)
+    {
+        return protocol_error("task_precondition", reason);
+    }
+    let is_worker = task_id.is_some();
     let desktop_setup = match tool_integrations::prepare(&state, agent_id, run_id, &execution_profile, turn_options,
         if is_worker || restricted { ditch_core::tool_integrations::InvocationPurpose::Worker } else { ditch_core::tool_integrations::InvocationPurpose::User }) {
         Ok(setup) => setup,

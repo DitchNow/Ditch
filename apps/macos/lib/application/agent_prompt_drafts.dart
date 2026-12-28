@@ -26,9 +26,12 @@ class AgentPromptDraft extends ChangeNotifier {
   }
 
   // Frozen until acknowledgement, even if the user changes the next draft.
+  String? requiredContext;
   bool submittedVisualizer = false;
   Map<String, dynamic> get submittedTurnOptions => {
     'computer_use_visualizer': submitting && submittedVisualizer,
+    if (submitting && requiredContext != null)
+      'required_context': requiredContext,
   };
 
   final attachments = <PromptAttachment>[];
@@ -59,6 +62,7 @@ class AgentPromptDraft extends ChangeNotifier {
       text = '';
       attachments.clear();
     }
+    requiredContext = null;
     submitting = false;
     notifyListeners();
   }

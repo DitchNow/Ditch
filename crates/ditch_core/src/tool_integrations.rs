@@ -11,6 +11,9 @@ pub const VERIFICATION_CAPABILITY: &str = "desktop_verification_v1";
 /// UI-owned options captured at submission, never supplied by the model.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TurnOptions {
+    /// Opaque, single-use local preparation. Never forward or silently discard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_context: Option<Uuid>,
     #[serde(default)]
     pub computer_use_visualizer: bool,
     /// Explicit verification runs only. Restricts tools/targets; grants no access.

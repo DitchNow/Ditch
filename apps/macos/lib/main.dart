@@ -789,8 +789,10 @@ class AgentSettingsScope extends InheritedWidget {
     required this.loadModels,
     this.runtimeClient,
     this.projectId,
+    this.composerProvider,
     required super.child,
   });
+  final EditionComposerProvider? composerProvider;
   final AgentExecutionSettings settings;
   final Future<List<AgentModelOption>> Function()? loadModels;
   final DitchRuntimeClient? runtimeClient;
@@ -800,6 +802,7 @@ class AgentSettingsScope extends InheritedWidget {
   @override
   bool updateShouldNotify(AgentSettingsScope oldWidget) =>
       settings != oldWidget.settings ||
+      composerProvider != oldWidget.composerProvider ||
       projectId != oldWidget.projectId ||
       runtimeClient != oldWidget.runtimeClient ||
       (loadModels == null) != (oldWidget.loadModels == null);
@@ -4050,6 +4053,11 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     );
   }
 
+  EditionComposerProvider? get _composerProvider {
+    final edition = widget.editionSurface;
+    return edition is EditionComposerProvider ? edition as EditionComposerProvider : null;
+  }
+
   bool _newAgentDialogOpen = false;
 
   Future<void> _startCodex() async {
@@ -4078,9 +4086,15 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
           skillsController: _tasks.skills,
           projectId: project.id,
           promptDraft: draft,
+          composerProvider: _composerProvider,
           isRemote: project.isRemote,
-          onSubmit: (prompt) =>
-              _startCodexRuntime(prompt, visualizer: draft.submittedVisualizer),
+          onSubmit: (prompt) {
+            if (_selectedProject.id != project.id ||
+                !identical(draft, _promptDrafts.forNewAgent(_projectKey(project), ''))) {
+              return Future.value(false);
+            }
+            return _startCodexRuntime(prompt, visualizer: draft.submittedVisualizer);
+          },
           onTask: () {
             Navigator.pop(context);
             unawaited(_chooseTaskForAgent());
@@ -4095,9 +4109,8 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   Future<bool> _startCodexRuntime(String prompt, {bool? visualizer}) async {
     final project = _selectedProject;
     final draft = _promptDrafts.forNewAgent(_projectKey(project), '');
-    final turnOptions = visualizer == null
-        ? draft.submittedTurnOptions
-        : {'computer_use_visualizer': visualizer};
+    final turnOptions = draft.submittedTurnOptions;
+    if (visualizer != null) turnOptions['computer_use_visualizer'] = visualizer;
     final profile = _settingsForProject(project.id).protocolValue;
     try {
       if (!await _prepareProjectForCodex(
@@ -4114,7 +4127,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         projectRoot: project.path,
         prompt: prompt,
         executionProfile: profile,
-        turnOptions: profile['inference_endpoint_id'] != null
+        turnOptions:
+            profile['inference_endpoint_id'] != null ||
+                turnOptions.containsKey('required_context')
             ? turnOptions
             : null,
       );
@@ -4322,6 +4337,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     }
 
     if (session.codexThreadId == null && !session.isTerminal) {
+      if (_promptDrafts.forAgent(session.localId, '').requiredContext != null) {
+        return false;
+      }
       return _startCodexRuntime(cleanPrompt);
     }
 
@@ -4364,7 +4382,9 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         agentId: session.localId,
         prompt: cleanPrompt,
         executionProfile: submittedProfile,
-        turnOptions: submittedProfile['inference_endpoint_id'] != null
+        turnOptions:
+            submittedProfile['inference_endpoint_id'] != null ||
+                turnOptions.containsKey('required_context')
             ? turnOptions
             : null,
       );
@@ -5820,6 +5840,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
                   child: AgentSettingsScope(
                     runtimeClient: _runtimeClient,
                     projectId: modelProjectId,
+                    composerProvider: _composerProvider,
                     settings: _settingsForProject(_selectedProject.id),
                     loadModels:
                         presentation.connection ==
@@ -12915,6 +12936,7 @@ class StartCodexSessionDialog extends StatefulWidget {
     this.skillsController,
     this.projectId,
     this.promptDraft,
+    this.composerProvider,
     this.isRemote = false,
     this.hostName,
     this.requiresModel = false,
@@ -12930,6 +12952,7 @@ class StartCodexSessionDialog extends StatefulWidget {
   final SkillsController? skillsController;
   final String? projectId;
   final AgentPromptDraft? promptDraft;
+  final EditionComposerProvider? composerProvider;
   final bool isRemote;
   final String? hostName;
   final bool requiresModel;
@@ -13042,6 +13065,7 @@ class _StartCodexSessionDialogState extends State<StartCodexSessionDialog> {
                             key: _composerKey,
                             initialText: widget.initialPrompt,
                             draft: _draft,
+                            composerProvider: widget.composerProvider,
                             executionSettings: settings,
                             runtimeClient: widget.runtimeClient,
                             projectId: widget.projectId,

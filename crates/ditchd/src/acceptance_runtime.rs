@@ -418,6 +418,9 @@ fn acceptance_request_inner(
             }
             _ => unreachable!(),
         };
+        let review = if action == "accept" {
+            Some(edition::board_review(state, &task)?)
+        } else { None };
         let validation_only = action == "revalidate";
         if next.revision == task.revision {
             next.touch();
@@ -438,6 +441,11 @@ fn acceptance_request_inner(
                 .check_revision(task.revision)
             {
                 return Ok(TaskResponse::Error(error));
+            }
+            if let Some(proof) = &review {
+                edition::board_accept(&mut locked, &task, proof)?;
+            } else if launch.is_some() {
+                edition::board_admit(&mut locked, &task)?;
             }
             let changes = vec![(next.clone(), audit)];
             locked
@@ -1375,7 +1383,11 @@ fn release_request(
             None
         };
         let mut prepared = Vec::new();
+        let mut reviews = Vec::new();
         for task in &originals {
+            if accepting {
+                reviews.push(edition::board_review(state, task).map_err(|e| invalid(&e))?);
+            }
             prepared.push(if accepting {
                 prepare_release_acceptance(task, &project)?
             } else {
@@ -1401,6 +1413,9 @@ fn release_request(
                     "Task became active; refresh and retry",
                 ));
             }
+        }
+        for (task, proof) in originals.iter().zip(&reviews) {
+            edition::board_accept(&mut locked, task, proof).map_err(|e| invalid(&e))?;
         }
         let created = if let ReleaseDestination::New(name) = destination {
             let release = ditch_core::ProjectRelease::new(project.id, name)?;

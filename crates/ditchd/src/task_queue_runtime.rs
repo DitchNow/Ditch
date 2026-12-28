@@ -624,7 +624,7 @@ fn claim_board_task(
             // A generation attempt never invalidates the saved, user-editable plan.
             Some("Add an implementation plan to run this task".to_string())
         } else {
-            None
+            edition::board_admit(&mut s, &task).err()
         };
     if reason.is_some() {
         if task.last_reason != reason {

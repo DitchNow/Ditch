@@ -374,8 +374,9 @@ impl RuntimeState {
             )
     }
     fn publish_tasks(&mut self, changes: Vec<(Task, TaskAudit)>) {
-        for (task, _) in changes {
-            self.tasks.insert(task.id, task.clone());
+        for (task, audit) in changes {
+            let previous = self.tasks.insert(task.id, task.clone());
+            edition::task_committed(self, &task, previous.as_ref(), &audit);
             self.broadcast(ServerEvent::TaskChanged(task));
         }
     }
@@ -946,6 +947,11 @@ fn prepare_task_request(
     let mut changes = Vec::new();
     let mut linked = None;
     let mut start = None;
+    if matches!(&request.operation, TaskOperation::Start { .. } | TaskOperation::Link { .. }
+        | TaskOperation::Transition { action: TaskAction::Start, .. }) {
+        edition::board_admit(&mut state, &task)
+            .map_err(|e| TaskError::new(TaskErrorCode::InvalidInput, e))?;
+    }
     let audit = match &request.operation {
         TaskOperation::Update { draft, .. } => {
             draft.validate()?;

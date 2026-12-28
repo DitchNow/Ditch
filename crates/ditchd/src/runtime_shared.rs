@@ -2221,6 +2221,9 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
             execution_profile,
             turn_options,
         } => {
+            if turn_options.required_context.is_some() {
+                return edition::required_turn(state, project_id, None, prompt, execution_profile, turn_options);
+            }
             if project_id.is_some_and(|id| project_by_id(&state, id).is_none()) {
                 return protocol_error(
                     "project_not_found",
@@ -2282,6 +2285,9 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
             execution_profile,
             turn_options,
         } => {
+            if turn_options.required_context.is_some() {
+                return protocol_error("context_unavailable", "Preview again in an open local conversation.");
+            }
             if let Some(project) = project_id
                 .and_then(|id| project_by_id(&state, id))
                 .filter(Project::is_remote)
@@ -3593,6 +3599,9 @@ fn forward_or_prompt_agent_with_options(
     execution_profile: AgentExecutionProfile,
     turn_options: ditch_core::tool_integrations::TurnOptions,
 ) -> ServerResponse {
+    if turn_options.required_context.is_some() {
+        return edition::required_turn(state, None, Some(agent_id), prompt, execution_profile, turn_options);
+    }
     let remote = remote_agent_connection(&state, agent_id);
     let Some((alias, _connections)) = remote else {
         return prompt_app_server_agent_with_options(state, agent_id, prompt, execution_profile, turn_options);
