@@ -127,7 +127,9 @@ impl Client {
         timeout: Duration,
     ) -> io::Result<Value> {
         self.next_id += 1;
-        let id = self.next_id;
+        self.call_with_id(method, params, timeout, json!(self.next_id))
+    }
+    pub fn call_with_id(&mut self, method: &str, params: Value, timeout: Duration, id: Value) -> io::Result<Value> {
         self.send(&json!({"id":id,"method":method,"params":params}))?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -147,7 +149,7 @@ impl Client {
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if value.get("id").and_then(Value::as_u64) == Some(id) && value.get("method").is_none()
+            if value.get("id") == Some(&id) && value.get("method").is_none()
             {
                 if let Some(error) = value.get("error") {
                     return Err(io::Error::other(format!("App Server {method}: {error}")));

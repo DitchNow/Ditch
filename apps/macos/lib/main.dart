@@ -57,6 +57,7 @@ export 'widgets/project_sidebar.dart';
 
 part 'ollama_ui.dart';
 part 'agent_model_picker.dart';
+part 'model_defaults.dart';
 part 'agent_composer.dart';
 part 'tool_integration_ui.dart';
 part 'conversation_scroll.dart';
@@ -640,6 +641,18 @@ class AgentExecutionSettings extends ChangeNotifier {
   String? inferenceEndpointId;
   String? boundEndpointId;
   bool providerBound = false;
+  bool modelSelected = false;
+  int _modelLoad = 0;
+  Future<void> inheritModel(DitchRuntimeClient client, String id) async {
+    if (providerBound || modelSelected) return;
+    final token = ++_modelLoad;
+    final defaults = await readModelDefaults(client, id);
+    if (_disposed || modelSelected || providerBound || token != _modelLoad) return;
+    final choice = defaults['project'] ?? defaults['global'];
+    inferenceEndpointId = choice['endpoint'];
+    model = choice['model'];
+    notifyListeners();
+  }
   List<AgentModelOption> ossModels = const [];
   Iterable<AgentModelOption> get allModels => [...models, ...ossModels];
   String? get selectionKey => model == null
@@ -732,6 +745,7 @@ class AgentExecutionSettings extends ChangeNotifier {
 
   void selectOption(AgentModelOption? option) {
     if (providerBound && option?.endpointId != boundEndpointId) return;
+    modelSelected = true;
     inferenceEndpointId = option?.endpointId;
     setModel(option?.id);
   }
@@ -766,7 +780,7 @@ class AgentExecutionSettings extends ChangeNotifier {
       ossError = 'OSS models unavailable: $error';
     } finally {
       loadingOssModels = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -2224,11 +2238,31 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   );
   final Set<String> _pendingMessageRefresh = {};
   final Map<String, AgentExecutionSettings> _projectExecutionSettings = {};
+  bool get _hasModelDefaults =>
+      _runtimeStatus?.capabilities.contains('model_defaults_v1') == true;
+
+  void _refreshModels() {
+    for (final entry in _projectExecutionSettings.entries) {
+      _loadDefault(entry.key, entry.value);
+    }
+  }
+
+  void _loadDefault(String? id, AgentExecutionSettings settings) {
+    if (!_hasModelDefaults ||
+        id == null ||
+        !_projects.any((p) => p.id == id && !p.isRemote)) {
+      return;
+    }
+    // Submit reads again and reports errors before launching a turn.
+    unawaited(settings.inheritModel(_runtimeClient, id).catchError((Object _) {}));
+  }
+
   AgentExecutionSettings _settingsForProject(String? id) =>
-      _projectExecutionSettings.putIfAbsent(
-        id ?? _selectedProject.path,
-        AgentExecutionSettings.new,
-      );
+      _projectExecutionSettings.putIfAbsent(id ?? _selectedProject.path, () {
+        final settings = AgentExecutionSettings();
+        _loadDefault(id, settings);
+        return settings;
+      });
 
   StreamSubscription<Map<String, dynamic>>? _runtimeEvents;
   late final _productUpdates =
@@ -2787,6 +2821,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       }
       final previousRuntime = _runtimeStatus;
       _runtimeStatus = confirmed;
+      _refreshModels();
       // Briefly connected subscriptions must not replenish their retry budget.
       _runtimeStableTimer = Timer(const Duration(seconds: 30), () {
         if (_isCurrentRuntimeAttempt(attempt)) _runtimeConnectionRetries = 0;
@@ -3139,6 +3174,19 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
       _runtimeClient,
     );
     final settingsSections = [
+      if (_hasModelDefaults)
+        EditionSettingsSection(
+          id: 'model-defaults',
+          icon: Icons.tune,
+          title: 'Default model',
+          subtitle: 'Ditch default and project overrides',
+          dialogBuilder: (client) => ModelDefaultsDialog(
+            client: client,
+            project: _selectedProjectOrNull?.isRemote == false
+                ? _selectedProjectOrNull
+                : null,
+          ),
+        ),
       ...editionSections.where(
         (section) =>
             showUnfinishedFeatureControls ||
@@ -3558,6 +3606,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _modelChanges.addListener(_refreshModels);
     _productUpdates.addListener(_productUpdateChanged);
     _hostedProjects?.addListener(_hostedChanged);
     _projects = List<DitchProject>.of(widget.initialProjects);
@@ -3577,6 +3626,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
 
   @override
   void dispose() {
+    _modelChanges.removeListener(_refreshModels);
     _applicationChannel.setMethodCallHandler(null);
     _hostedProjects?.removeListener(_hostedChanged);
     _hostedProjects?.dispose();
@@ -4111,8 +4161,13 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
     final draft = _promptDrafts.forNewAgent(_projectKey(project), '');
     final turnOptions = draft.submittedTurnOptions;
     if (visualizer != null) turnOptions['computer_use_visualizer'] = visualizer;
-    final profile = _settingsForProject(project.id).protocolValue;
+    final settings = _settingsForProject(project.id);
     try {
+      if (_hasModelDefaults && project.id != null && !project.isRemote) {
+        await settings.inheritModel(_runtimeClient, project.id!);
+        if (!mounted || _selectedProject.id != project.id) return false;
+      }
+      final profile = settings.protocolValue;
       if (!await _prepareProjectForCodex(
             project,
             oss: profile['inference_endpoint_id'] != null,
@@ -4161,6 +4216,11 @@ class _CommandCenterScreenState extends State<CommandCenterScreen>
         throw const FormatException(
           'Runtime did not acknowledge the new agent.',
         );
+      }
+      if (_hasModelDefaults && !project.isRemote) {
+        settings.modelSelected = false;
+        settings.reasoningEffort = null;
+        _loadDefault(project.id, settings);
       }
       return true;
     } on Object catch (error) {

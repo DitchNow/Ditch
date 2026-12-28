@@ -505,7 +505,7 @@ pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, even
     if !client.server_agent.split_whitespace().any(|v| v.ends_with("/0.179.0")) {
         tool = None;
     }
-    if launch.resume_thread.is_none() && let Some(t) = &tool {
+    if expected_provider.is_none() && launch.resume_thread.is_none() && let Some(t) = &tool {
         thread_params["dynamicTools"] = json!([t.declaration]);
     }
     let method = if let Some(thread_id) = launch.resume_thread {
@@ -517,7 +517,8 @@ pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, even
     // Verify the named thread connection first. Codex's broad inventory query
     // can launch a separate helper even when threadId is supplied.
     let mut initial_response = if let Some(policy) = &oss_policy {
-        let result = client.call(method, thread_params)?;
+        // Preserve the thread correlation ID for guarded text attachments.
+        let result = client.call_with_id(method, thread_params, STARTUP_TIMEOUT, json!(THREAD_ID))?;
         let provider = launch
             .inference_provider
             .expect("OSS policy requires a provider");
@@ -663,7 +664,7 @@ pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, even
                 if value["method"] == "item/tool/call" && !value["id"].is_null() {
                     let p = &value["params"];
                     let call = p["callId"].as_str().unwrap_or("");
-                    let allowed = !closed && destination_ok && !call.is_empty() && call.len() <= 128
+                    let allowed = !closed && expected_provider.is_none() && destination_ok && !call.is_empty() && call.len() <= 128
                         && calls.len() < 8 && line.len() <= 8192
                         && p["namespace"].is_null()
                         && gate.thread.is_some() && gate.turn.is_some()
@@ -705,8 +706,10 @@ pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, even
                 if value.get("method").is_none()
                     && value.get("id").and_then(Value::as_str) == Some(THREAD_ID)
                 {
+                    let expected = expected_provider.as_deref().unwrap_or("openai");
                     destination_ok = value.pointer("/result/thread/modelProvider")
-                        .or_else(||value.pointer("/result/modelProvider")).and_then(Value::as_str)==Some("openai");
+                        .or_else(||value.pointer("/result/modelProvider")).and_then(Value::as_str)==Some(expected)
+                        && value.pointer("/result/modelProvider").is_none_or(|v| v == expected);
                     if destination_ok && let Some(t) = &tool {
                         let query=t.orient.clone();
                         let original=prompt.clone();

@@ -590,6 +590,7 @@ impl RuntimeState {
 
     fn runtime_status(&self) -> RuntimeStatus {
         let mut capabilities = vec![
+            "model_defaults_v1".to_owned(),
             ditch_core::tool_integrations::CAPABILITY.to_owned(),
             ollama::CAPABILITY.to_owned(),
             "ollama_inference_v1".to_owned(),
@@ -1518,6 +1519,10 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<RuntimeState>>) -> io:
     stream.flush()
 }
 
+mod model_defaults {
+    include!("model_defaults.rs");
+}
+
 fn handle_operation(
     request_id: Uuid,
     request: ClientRequest,
@@ -2390,6 +2395,12 @@ fn handle_request(request: ClientRequest, state: Arc<Mutex<RuntimeState>>) -> Se
                 )
             } else {
                 list_agent_models(state, provider, project_id)
+            }
+        }
+        ClientRequest::ModelDefaults { project_id, update, inherit } => {
+            match model_defaults::request(&mut state.lock().unwrap(), project_id, update, inherit) {
+                Ok(data) => ServerResponse::ModelDefaults(data),
+                Err(message) => protocol_error("model_defaults", message),
             }
         }
         ClientRequest::Ollama(request) => ollama_request(state, request),

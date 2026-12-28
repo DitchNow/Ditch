@@ -239,7 +239,7 @@ fn start_remote_app_server_session_linked(
             format!("Ditch desktop setup failed: {reason}. No model turn was started.")),
     };
     let desktop = desktop_setup.lease();
-    let turn_tool = if supplied_context.is_some() || remote || restricted || binding.is_some() || inference_provider.is_some() {
+    let turn_tool = if supplied_context.is_some() || remote || restricted || binding.is_some() || !edition::context_destination(&state.lock().unwrap(), project.id, inference_provider.as_ref()) {
         None
     } else {
         edition::turn_tool(&state, project.id, &project.root, run.id, run_id)
@@ -509,7 +509,7 @@ fn prompt_app_server_agent_with_options(
         }
     };
     let desktop = desktop_setup.lease();
-    let turn_tool = if supplied_context.is_some() || remote || restricted || is_worker || inference_provider.is_some() {
+    let turn_tool = if supplied_context.is_some() || remote || restricted || is_worker || !edition::context_destination(&state.lock().unwrap(), project_id, inference_provider.as_ref()) {
         None
     } else {
         edition::turn_tool(&state, project_id, &project_root, agent_id, run_id)

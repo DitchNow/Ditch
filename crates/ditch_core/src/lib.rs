@@ -144,6 +144,25 @@ pub struct AgentExecutionProfile {
     pub approval: AgentApprovalPreset,
 }
 
+/// A model preference never grants tools, skills or approval permissions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelChoice {
+    pub endpoint: Option<Uuid>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDefaults {
+    pub global: ModelChoice,
+    pub project: Option<ModelChoice>,
+}
+impl ModelDefaults {
+    pub fn effective(&self) -> &ModelChoice {
+        self.project.as_ref().unwrap_or(&self.global)
+    }
+}
+
 pub mod ollama;
 pub mod tool_integrations;
 

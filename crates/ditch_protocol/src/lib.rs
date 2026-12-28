@@ -32,6 +32,12 @@ impl<T> Envelope<T> {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ClientRequest {
     ToolIntegration(ditch_core::tool_integrations::ToolIntegrationRequest),
+    ModelDefaults {
+        project_id: Option<ProjectId>,
+        update: Option<ditch_core::ModelChoice>,
+        #[serde(default)]
+        inherit: bool,
+    },
     Ollama(ditch_core::ollama::OllamaRequest),
     SkillRequest(ditch_core::SkillRequest),
     TaskRequest(ditch_core::TaskRequest),
@@ -379,6 +385,7 @@ pub enum ServerResponse {
     SshConfigPreview(String),
     RemoteSetup(RemoteSetupStatus),
     RemoteDirectory(RemoteDirectory),
+    ModelDefaults(ditch_core::ModelDefaults),
     AgentModels(Vec<AgentModel>),
     CodexInstallations(Vec<CodexInstallation>),
     CodexReadiness(CodexReadiness),

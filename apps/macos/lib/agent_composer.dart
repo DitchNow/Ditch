@@ -222,8 +222,7 @@ class AgentComposerState extends State<AgentComposer> {
       widget.draft != null &&
       _client != null &&
       _project != null &&
-      (!widget.hasSession || widget.agentId != null) &&
-      _settings.protocolValue['inference_endpoint_id'] == null;
+      (!widget.hasSession || widget.agentId != null);
 
   Future<void> submit() => _submit(false);
   Future<void> _submit(bool prepare) async {

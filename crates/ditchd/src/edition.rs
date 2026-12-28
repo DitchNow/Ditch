@@ -8,6 +8,10 @@ pub const RUNTIME_EDITION: &str = "community";
 /// constructed because they are not dependencies of this repository.
 pub struct State;
 
+pub(super) fn model_owner(_: &RuntimeState) -> Option<uuid::Uuid> { None }
+
+pub fn context_destination(_: &RuntimeState, _: ditch_core::ProjectId, _: Option<&crate::ollama::ResolvedOllamaProvider>) -> bool { false }
+
 pub fn turn_context(
     _state: &Arc<Mutex<RuntimeState>>,
     _project: ditch_core::ProjectId,
