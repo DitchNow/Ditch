@@ -156,6 +156,9 @@ impl DitchStore {
                 to_json(response)?
             ],
         )?;
+        if let Some(extension) = &self.task_extension {
+            extension(&tx, changes)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -255,12 +258,17 @@ impl DitchStore {
         changes: &[(Task, TaskAudit)],
         extension: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        let observer = self.task_extension.clone();
         self.with_extension_transaction(namespace, |tx| {
             for (task, audit) in changes {
                 write_task(tx, task)?;
                 write_audit(tx, audit)?;
             }
-            extension(tx)
+            let result = extension(tx)?;
+            if let Some(observer) = observer {
+                observer(tx, changes)?;
+            }
+            Ok(result)
         })
     }
 
@@ -307,6 +315,9 @@ impl DitchStore {
                     to_json(response)?
                 ],
             )?;
+        }
+        if let Some(extension) = &self.task_extension {
+            extension(&tx, changes)?;
         }
         tx.commit()?;
         Ok(())
@@ -507,7 +518,7 @@ mod tests {
         use ditch_core::{ProjectRelease, ReleaseDestination, TaskOperation};
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA).unwrap();
-        let mut store = DitchStore { connection };
+        let mut store = DitchStore::from_connection(connection);
         store.initialize_tasks().unwrap();
         let p = Project::new("P", "/tmp/p");
         let q = Project::new("Q", "/tmp/q");
@@ -560,7 +571,7 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA).unwrap();
         connection.execute_batch("CREATE TABLE private_extension(value TEXT); INSERT INTO private_extension VALUES('keep');").unwrap();
-        let mut store = DitchStore { connection };
+        let mut store = DitchStore::from_connection(connection);
         let project = Project::new("Legacy", "/tmp/legacy");
         store.upsert_project(&project).unwrap();
         for state in [
@@ -601,7 +612,7 @@ mod tests {
     fn task_mutation_history_and_receipt_are_atomic_on_storage_failure() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA).unwrap();
-        let mut store = DitchStore { connection };
+        let mut store = DitchStore::from_connection(connection);
         store.initialize_tasks().unwrap();
         let project = Project::new("Atomic", "/tmp/atomic");
         store.upsert_project(&project).unwrap();
@@ -624,6 +635,19 @@ mod tests {
             .unwrap();
         let mut next = task.clone();
         next.title = "Must roll back".into();
+        next.touch();
+        store.connection.execute_batch("CREATE TABLE observer(id TEXT)").unwrap();
+        store.set_task_extension(Some(std::sync::Arc::new(|tx, batch| {
+            assert_eq!(batch.len(), 1);
+            tx.execute("INSERT INTO observer VALUES(?1)", [batch[0].1.id.to_string()])?;
+            Err(StoreError::InvalidData("injected failure".into()))
+        })));
+        let change = (next.clone(), next.audit(TaskActor::User, "edit", None, None));
+        assert!(store.save_task_changes(std::slice::from_ref(&change), None, None).is_err());
+        assert_eq!(store.load_tasks().unwrap(), vec![task.clone()]);
+        let count: i64 = store.connection.query_row("SELECT count(*) FROM observer", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        store.set_task_extension(None);
         next.touch();
         // Duplicate immutable audit ID fails after the attempted projection write.
         assert!(

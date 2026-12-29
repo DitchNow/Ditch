@@ -544,7 +544,8 @@ fn board_execution_busy(s: &RuntimeState, project: &Project, except: Option<Agen
             || !s
                 .projects
                 .values()
-                .any(|p| p.id == task.project_id && board_workspace(p) == workspace)
+                .any(|p| p.id == task.project_id && edition::resolve_task(s,task.id,p)
+                    .map_or(true, |v| board_workspace(&v) == workspace))
         {
             return false;
         }
@@ -611,7 +612,7 @@ fn claim_board_task(
     let reason =
         if selected.is_some_and(|id| s.agents.contains_key(&id) && !board_agent_idle(&s, id)) {
             Some("Waiting for the selected agent to become idle".to_string())
-        } else if board_execution_busy(&s, project, None) {
+        } else if board_execution_busy(&s, &edition::resolve_task(&s,task.id,project)?, None) {
             Some("Waiting for another board task in this project".to_string())
         } else if task
             .planning

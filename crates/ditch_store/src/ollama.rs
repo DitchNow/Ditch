@@ -96,9 +96,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ditch-ollama-store-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let database = root.join("endpoints.sqlite");
-        let store = DitchStore {
-            connection: Connection::open(&database).unwrap(),
-        };
+        let store = DitchStore::from_connection(Connection::open(&database).unwrap());
         store.connection.execute_batch("CREATE TABLE community_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT)").unwrap();
         store.initialize_ollama().unwrap();
         let endpoint = OllamaEndpoint {
@@ -172,9 +170,7 @@ mod tests {
         assert_eq!(disabled.api_root_url, endpoint.api_root_url);
         assert_eq!(disabled.models, endpoint.models);
         drop(store);
-        let store = DitchStore {
-            connection: Connection::open(&database).unwrap(),
-        };
+        let store = DitchStore::from_connection(Connection::open(&database).unwrap());
         store.initialize_ollama().unwrap();
         assert_eq!(
             store.ollama_endpoint(endpoint.id).unwrap().unwrap(),

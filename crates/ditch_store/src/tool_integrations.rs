@@ -75,9 +75,7 @@ mod tests {
     use super::*;
     #[test]
     fn interrupted_actions_are_not_replayed_and_receipts_contain_no_payload() {
-        let store = DitchStore {
-            connection: Connection::open_in_memory().unwrap(),
-        };
+        let store = DitchStore::from_connection(Connection::open_in_memory().unwrap());
         store.connection.execute_batch("CREATE TABLE community_schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT)").unwrap();
         store.initialize_tool_integrations().unwrap();
         let receipt = ToolOperationReceipt {

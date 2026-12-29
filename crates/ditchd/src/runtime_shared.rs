@@ -495,11 +495,20 @@ impl RuntimeState {
                         codex_title_from_state_at(id, run.origin_codex_home.as_deref())
                     });
                 }
+                // Retain history even if a task workspace is gone. Never resume
+                // such a thread against the registered checkout.
+                let project_root = match run.task_id {
+                    None => project.root.clone(),
+                    Some(id) => match edition::task_workspace(&store, id, project) {
+                        Ok(p) => p.root,
+                        Err(_) => PathBuf::new(),
+                    },
+                };
                 Some((
                     run.id,
                     AgentRecord {
                         run,
-                        project_root: project.root.clone(),
+                        project_root,
                         messages: agent.messages,
                         terminal_failure: agent.terminal_failure,
                     },
@@ -4268,7 +4277,14 @@ fn persist_launch_failure(
         .codex_home
         .as_ref()
         .map(|value| value.to_string_lossy().into_owned());
-    let persisted = state.store.upsert_project(&project).and_then(|_| {
+    // A linked worker may have a separate execution root. A launch failure
+    // must never register that directory as the project.
+    let registration = if run.task_id.is_some() {
+        Ok(())
+    } else {
+        state.store.upsert_project(&project)
+    };
+    let persisted = registration.and_then(|_| {
         state.store.persist_failed_agent(
             &run,
             &user_message,
@@ -4280,7 +4296,9 @@ fn persist_launch_failure(
     if let Err(store_error) = persisted {
         return protocol_error("agent_store_failed", store_error.to_string());
     }
-    state.projects.insert(project.root_key(), project.clone());
+    if run.task_id.is_none() {
+        state.projects.insert(project.root_key(), project.clone());
+    }
     let mut messages = state.agents.get(&run.id).map(|r| r.messages.clone()).unwrap_or_default();
     messages.extend([user_message.clone(), system_message.clone()]);
     state.agents.insert(
@@ -4293,7 +4311,9 @@ fn persist_launch_failure(
         },
     );
     state.attention.push(attention.clone());
-    state.broadcast(ServerEvent::ProjectChanged(project));
+    if run.task_id.is_none() {
+        state.broadcast(ServerEvent::ProjectChanged(project));
+    }
     state.broadcast(ServerEvent::AgentChanged(run));
     state.broadcast(ServerEvent::AgentMessageAppended(user_message));
     state.broadcast(ServerEvent::AgentMessageAppended(system_message));

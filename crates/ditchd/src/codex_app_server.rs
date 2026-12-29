@@ -318,10 +318,18 @@ pub struct TurnTool {
 
 #[cfg(test)]
 pub fn spawn_turn(launch: Launch<'_>, events: Sender<Event>) -> io::Result<SpawnedTurn> {
-    spawn_turn_with_tool(None, launch, events)
+    spawn_turn_with_tool(None, None, launch, events)
 }
 
-pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, events: Sender<Event>) -> io::Result<SpawnedTurn> {
+/// Optional last check after thread negotiation, immediately before sending work.
+pub(crate) type BeforeTurn = Box<dyn Fn(AgentId) -> bool + Send>;
+
+pub fn spawn_turn_with_tool(
+    mut tool: Option<TurnTool>,
+    before_turn: Option<BeforeTurn>,
+    launch: Launch<'_>,
+    events: Sender<Event>,
+) -> io::Result<SpawnedTurn> {
     let desktop = if launch.inference_provider.is_some()
         && launch.execution_profile.approval == ditch_core::AgentApprovalPreset::FullAccess
         && !launch.remote && !launch.restricted {
@@ -602,6 +610,7 @@ pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, even
     let effort = launch.execution_profile.reasoning_effort.clone();
     let project_id = launch.project_id;
     let agent_id = launch.agent_id;
+    let expected_thread = launch.resume_thread.map(str::to_owned);
     let reader_events = events.clone();
     std::thread::spawn(move || {
         let mut waiting_for = Some(THREAD_ID);
@@ -787,6 +796,7 @@ pub fn spawn_turn_with_tool(mut tool: Option<TurnTool>, launch: Launch<'_>, even
                 &skills,
                 oss_policy.as_ref(),
                 if attached { tool.as_ref() } else { None },
+                before_turn.as_ref().map(|check| (check, expected_thread.as_deref())),
             );
         }
         *reader_ids.lock().unwrap()=None;
@@ -903,7 +913,7 @@ fn handle_line(
     skills: &[ditch_core::SkillBinding],
 ) {
     handle_line_with_policy(line, writer, pending, events, project_id, agent_id,
-        cwd, prompt, model, effort, approval_policy, sandbox_policy, skills, None, None);
+        cwd, prompt, model, effort, approval_policy, sandbox_policy, skills, None, None, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -923,6 +933,7 @@ fn handle_line_with_policy(
     skills: &[ditch_core::SkillBinding],
     oss_policy: Option<&crate::oss_tool_policy::OssToolPolicy>,
     attachment: Option<&TurnTool>,
+    before_turn: Option<(&BeforeTurn, Option<&str>)>,
 ) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         let text = line.trim();
@@ -946,7 +957,9 @@ fn handle_line_with_policy(
         if let Some(model) = value.pointer("/result/model").and_then(Value::as_str) {
             let _ = events.send(Event::EffectiveModel(model.to_owned()));
         }
-        let _ = events.send(Event::ThreadReady(thread_id.to_owned()));
+        if before_turn.is_none() {
+            let _ = events.send(Event::ThreadReady(thread_id.to_owned()));
+        }
         if let Some(name) = value.pointer("/result/thread/name").and_then(Value::as_str)
             .and_then(ditch_core::normalize_session_title)
         {
@@ -1008,10 +1021,20 @@ fn handle_line_with_policy(
             let _=events.send(Event::Failed("Context access changed before send. Review the session.".into()));
             return;
         }
-        let written = write_message(
-            &writer,
-            &json!({"id": TURN_ID, "method": "turn/start", "params": params}),
-        );
+        let message = json!({"id": TURN_ID, "method": "turn/start", "params": params});
+        let written = if let Some((check, expected)) = before_turn {
+            let written = write_checked(&writer, &message, || {
+                !thread_id.trim().is_empty()
+                    && expected.is_none_or(|id| id == thread_id)
+                    && check(agent_id)
+            });
+            if written.is_ok() {
+                let _ = events.send(Event::ThreadReady(thread_id.to_owned()));
+            }
+            written
+        } else {
+            write_message(&writer, &message)
+        };
         if let Some(t)=attachment { (t.delivered)(false,written.is_ok()); }
         if let Err(error) = written {
             let _ = events.send(Event::Failed(format!(
@@ -1383,6 +1406,14 @@ fn rpc_error(value: &Value) -> Option<String> {
 }
 
 fn write_message(writer: &Arc<Mutex<ChildStdin>>, value: &Value) -> io::Result<()> {
+    write_checked(writer, value, || true)
+}
+
+fn write_checked(
+    writer: &Arc<Mutex<ChildStdin>>,
+    value: &Value,
+    authorized: impl Fn() -> bool,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut writer = loop {
@@ -1427,6 +1458,14 @@ fn write_message(writer: &Arc<Mutex<ChildStdin>>, value: &Value) -> io::Result<(
         }
         if ready <= 0 {
             continue;
+        }
+        // A busy writer or a full pipe can delay delivery for seconds. Check
+        // after that wait, including retries until the first byte leaves.
+        if remaining.len() == bytes.len() && !authorized() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Task authorization changed during setup. No turn was sent.",
+            ));
         }
         match writer.write(remaining) {
             Ok(0) => {
@@ -1476,6 +1515,36 @@ mod tests {
 
     fn ids() -> (ProjectId, AgentId) {
         (ProjectId::new(), AgentId::new())
+    }
+
+    #[test]
+    fn guarded_turn_checks_the_resumed_thread_and_never_writes_on_denial() {
+        let (project, agent) = ids();
+        for (expected, allow) in [(None, false), (Some("other"), true), (Some("target"), true)] {
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn().unwrap();
+            let writer = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+            let (events, rx) = mpsc::channel();
+            let guard: BeforeTurn = Box::new(move |actual| actual == agent && allow);
+            handle_line_with_policy(
+                &json!({"id":THREAD_ID,"result":{"thread":{"id":"target"}}}).to_string(),
+                &Arc::downgrade(&writer), &Default::default(), &events, project, agent,
+                Path::new("/"), "private task", None, None, "never", &json!({}), &[],
+                None, None, Some((&guard, expected)),
+            );
+            drop(writer);
+            let output = child.wait_with_output().unwrap();
+            if expected == Some("target") {
+                assert!(matches!(rx.try_recv(), Ok(Event::ThreadReady(_))));
+                let request: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(request["method"], "turn/start");
+            } else {
+                assert!(matches!(rx.try_recv(), Ok(Event::Failed(_))));
+                assert!(output.stdout.is_empty());
+            }
+        }
     }
 
     #[test]

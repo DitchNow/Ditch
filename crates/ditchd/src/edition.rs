@@ -110,12 +110,36 @@ pub fn required_turn(
     )
 }
 
+// Execution directories never change the registered project or Board identity.
+pub fn task_workspace(_: &DitchStore, _: ditch_core::TaskId, project: &ditch_core::Project)
+    -> Result<ditch_core::Project, String> {
+    Ok(project.clone())
+}
+
+pub fn resolve_task(state: &RuntimeState, id: ditch_core::TaskId, project: &ditch_core::Project)
+    -> Result<ditch_core::Project, String> {
+    task_workspace(&state.store, id, project)
+}
+
+pub fn validation_copy(project: &ditch_core::Project, _: bool)
+    -> Result<(ditch_core::Project, ()), String> {
+    Ok((project.clone(), ()))
+}
+
+pub fn review_diff(project: &ditch_core::Project, _: bool)
+    -> Result<String, String> {
+    super::acceptance_evidence::diff(&project.root)
+}
+
 pub fn board_admit(_: &mut RuntimeState, _: &ditch_core::Task) -> Result<(), String> {
     Ok(())
 }
 
-pub fn board_launch(_: &Arc<Mutex<RuntimeState>>, _: ditch_core::TaskId) -> Result<(), String> {
-    Ok(())
+pub fn board_launch(
+    _: &Arc<Mutex<RuntimeState>>,
+    _: ditch_core::TaskId,
+) -> Result<Option<crate::codex_app_server::BeforeTurn>, String> {
+    Ok(None)
 }
 
 pub struct BoardReview;
@@ -146,6 +170,17 @@ pub fn task_committed(
 #[cfg(test)]
 mod extension_tests {
     use super::*;
+    #[test]
+    fn default_task_workspace_preserves_registered_checkout() {
+        let state = crate::tests::test_runtime();
+        let project = ditch_core::Project::new("Example", state.paths.data_dir.clone());
+        let execution = task_workspace(&state.store, ditch_core::TaskId::new(), &project).unwrap();
+        assert_eq!(execution.id, project.id);
+        assert_eq!(execution.root, project.root);
+        let (validation, ()) = validation_copy(&execution, false).unwrap();
+        assert_eq!(validation.root, project.root);
+    }
+
     #[test]
     fn required_context_without_provider_never_launches() {
         let state = Arc::new(Mutex::new(crate::tests::test_runtime()));

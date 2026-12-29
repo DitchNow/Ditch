@@ -156,7 +156,9 @@ impl WriterGuard {
                 .tasks
                 .get(&task_id)
                 .ok_or("The linked task is unavailable.")?;
-            if task.project_id != project.id {
+            let registered = locked.projects.values().find(|p| p.id == task.project_id)
+                .ok_or("The linked project is unavailable.")?;
+            if task.project_id != project.id || edition::resolve_task(&locked,task.id,registered)?.root != project.root {
                 return Err("The linked task belongs to another project.".into());
             }
             // Conversation turns do not authorize board transitions. Coordinator
@@ -274,6 +276,10 @@ impl RuntimeState {
             })
         {
             return Err("The selected conversation is still active".into());
+        }
+        if let Some(p) = self.projects.values().find(|p| p.id == task.project_id && !p.is_remote())
+            && record.project_root != edition::resolve_task(self, task.id, p)?.root {
+            return Err("The conversation belongs to a different workspace. Choose a new agent.".into());
         }
         let original = &run.execution_profile;
         let same_skills = original.skills.len() == profile.skills.len()

@@ -86,6 +86,15 @@ fn start_remote_app_server_session_linked(
         };
         project
     };
+    let registered_root = project.root.clone();
+    let project = match binding {
+        Some((task_id, _)) => match edition::resolve_task(&state.lock().unwrap(), task_id, &project) {
+            Ok(p) => p,
+            Err(e) => return protocol_error("task_workspace", e),
+        },
+        None => project,
+    };
+    let separate = registered_root != project.root;
     if project.name != project_name
         || project.root != canonical_project_root(Path::new(&project_root))
     {
@@ -117,14 +126,14 @@ fn start_remote_app_server_session_linked(
         Ok(p) => p,
         Err(message) => return protocol_error("inference_endpoint_unavailable", message),
     };
-    if let Err(error) = ensure_project_metadata(&project) {
+    if !separate && let Err(error) = ensure_project_metadata(&project) {
         return protocol_error("project_metadata_failed", error.to_string());
     }
     if let Err(error) = verify_project_git_policy(&project) {
         return error;
     }
 
-    {
+    if !separate {
         let mut guard = state.lock().unwrap();
         if let Err(error) = guard.store.upsert_project(&project) {
             return protocol_error("project_store_failed", error.to_string());
@@ -134,6 +143,10 @@ fn start_remote_app_server_session_linked(
     }
     let previous = binding.and_then(|(_, id)| state.lock().unwrap().agents.get(&id).cloned());
     let remote = state.lock().unwrap().remote_runtime;
+    if separate && (remote || !execution_profile.skills.is_empty()
+        || execution_profile.approval == ditch_core::AgentApprovalPreset::FullAccess) {
+        return protocol_error("task_workspace", "This task requires a local, restricted session without extra roots.");
+    }
     let mut execution_profile = execution_profile;
     execution_profile.transport = ditch_core::AgentTransport::AppServer;
     let now = Utc::now();
@@ -199,11 +212,13 @@ fn start_remote_app_server_session_linked(
         return protocol_error("skill_unavailable", error);
     }
     let extra_roots = selected_skill_roots(&execution_profile.skills);
-    if let Some((id, _)) = binding
-        && let Err(reason) = edition::board_launch(&state, id)
-    {
-        return protocol_error("task_precondition", reason);
-    }
+    let before_turn = match binding.map(|(id, _)| id) {
+        Some(id) => match edition::board_launch(&state, id) {
+            Ok(check) => check,
+            Err(reason) => return protocol_error("task_precondition", reason),
+        },
+        None => None,
+    };
     let run_id = Uuid::new_v4();
     let user_message = AgentChatMessage {
         agent_id: run.id,
@@ -230,8 +245,16 @@ fn start_remote_app_server_session_linked(
         .as_ref()
         .map(|p| p.as_os_str().to_owned());
     let (event_tx, event_rx) = mpsc::channel();
-    let restricted = edition::restricted_agent(&state.lock().unwrap(), run.id);
-    let protected_roots = {let s=state.lock().unwrap();let mut roots=vec![s.paths.data_dir.clone()];if let Some(home)=s.codex_home.clone().or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".codex"))){roots.push(home);}roots};
+    let restricted = separate || edition::restricted_agent(&state.lock().unwrap(), run.id);
+    let protected_roots = {
+        let s = state.lock().unwrap();
+        let mut roots = vec![s.paths.data_dir.clone()];
+        if let Some(home) = s.codex_home.clone().or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))) {
+            roots.push(home);
+        }
+        if separate { roots.push(registered_root.clone()); }
+        roots
+    };
     let desktop_setup = match tool_integrations::prepare(&state, run.id, run_id, &execution_profile, turn_options,
         if binding.is_some() || restricted { ditch_core::tool_integrations::InvocationPurpose::Worker } else { ditch_core::tool_integrations::InvocationPurpose::User }) {
         Ok(setup) => setup,
@@ -246,6 +269,7 @@ fn start_remote_app_server_session_linked(
     };
     let spawned = match codex_app_server::spawn_turn_with_tool(
         turn_tool,
+        before_turn,
         codex_app_server::Launch {
             desktop_setup: Some(&desktop_setup),
             inference_provider: inference_provider.as_ref(),
@@ -463,6 +487,23 @@ fn prompt_app_server_agent_with_options(
     let Some(project) = project_by_id(&state, project_id) else {
         return protocol_error("project_not_found", "Project not registered");
     };
+    let task_id = state.lock().unwrap().agents.get(&agent_id).and_then(|a| a.run.task_id);
+    let registered_root = project.root.clone();
+    let project = match task_id {
+        Some(id) => match edition::resolve_task(&state.lock().unwrap(), id, &project) {
+            Ok(p) => p,
+            Err(e) => return protocol_error("task_workspace", e),
+        },
+        None => project,
+    };
+    let separate = registered_root != project.root;
+    if separate && (remote || !execution_profile.skills.is_empty()
+        || execution_profile.approval == ditch_core::AgentApprovalPreset::FullAccess) {
+        return protocol_error("task_workspace", "This task requires a local, restricted session without extra roots.");
+    }
+    if project_root != project.root {
+        return protocol_error("task_workspace", "Session workspace changed. Review the assignment.");
+    }
     let writer = match WriterGuard::acquire_direct_prompt(&state, agent_id, &project, &execution_profile) {
         Ok(w) => w,
         Err(e) => return protocol_error("workspace_busy", e),
@@ -489,15 +530,24 @@ fn prompt_app_server_agent_with_options(
         .as_ref()
         .map(|p| p.as_os_str().to_owned());
     let (event_tx, event_rx) = mpsc::channel();
-    let restricted = edition::restricted_agent(&state.lock().unwrap(), agent_id);
-    let protected_roots = {let s=state.lock().unwrap();let mut roots=vec![s.paths.data_dir.clone()];if let Some(home)=s.codex_home.clone().or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".codex"))){roots.push(home);}roots};
+    let restricted = registered_root != project_root || edition::restricted_agent(&state.lock().unwrap(), agent_id);
+    let protected_roots = {
+        let s = state.lock().unwrap();
+        let mut roots = vec![s.paths.data_dir.clone()];
+        if let Some(home) = s.codex_home.clone().or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))) {
+            roots.push(home);
+        }
+        if separate { roots.push(registered_root.clone()); }
+        roots
+    };
     let run_id = uuid::Uuid::new_v4();
-    let task_id = state.lock().unwrap().agents.get(&agent_id).and_then(|a| a.run.task_id);
-    if let Some(id) = task_id
-        && let Err(reason) = edition::board_launch(&state, id)
-    {
-        return protocol_error("task_precondition", reason);
-    }
+    let before_turn = match task_id {
+        Some(id) => match edition::board_launch(&state, id) {
+            Ok(check) => check,
+            Err(reason) => return protocol_error("task_precondition", reason),
+        },
+        None => None,
+    };
     let is_worker = task_id.is_some();
     let desktop_setup = match tool_integrations::prepare(&state, agent_id, run_id, &execution_profile, turn_options,
         if is_worker || restricted { ditch_core::tool_integrations::InvocationPurpose::Worker } else { ditch_core::tool_integrations::InvocationPurpose::User }) {
@@ -516,6 +566,7 @@ fn prompt_app_server_agent_with_options(
     };
     let spawned = match codex_app_server::spawn_turn_with_tool(
         turn_tool,
+        before_turn,
         codex_app_server::Launch {
             desktop_setup: Some(&desktop_setup),
             inference_provider: inference_provider.as_ref(),

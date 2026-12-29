@@ -293,6 +293,8 @@ fn acceptance_request_inner(
         if state.lock().unwrap().task_live(&task) {
             return Err("Stop the task loop before changing its acceptance or review state".into());
         }
+        let registered_root = project.root.clone();
+        let project = edition::resolve_task(&state.lock().unwrap(), id, &project)?;
         if let TaskOperation::ReviewDiff { submission_id, .. } = request.operation {
             let submission = task
                 .acceptance
@@ -306,7 +308,11 @@ fn acceptance_request_inner(
             }
             return Ok(TaskResponse::Diff {
                 text: if current.head.is_some() {
-                    acceptance_evidence::diff(&project.root)?
+                    let text = edition::review_diff(&project, project.root != registered_root)?;
+                    if acceptance_workspace(&project.root, &task.acceptance.config)?.fingerprint != current.fingerprint {
+                        return Err("Workspace changed while reading the review.".into());
+                    }
+                    text
                 } else {
                     "No Git diff is available. Inspect the captured file list.".into()
                 },
@@ -471,6 +477,25 @@ fn begin_acceptance(
     profile.transport = ditch_core::AgentTransport::AppServer;
     profile.skills = task.skills.clone();
     let owner = task.assigned_agent_id.unwrap_or_default();
+    let selected = {
+        let s = state.lock().unwrap();
+        s.projects.values().find(|p| p.id == task.project_id && p.id == project.id)
+            .ok_or_else(|| "Project no longer registered".to_string())
+            .and_then(|p| {
+                let execution = edition::resolve_task(&s, task.id, p)?;
+                if project.root != p.root && project.root != execution.root {
+                    return Err("Workspace changed before launch".into());
+                }
+                Ok(execution)
+            })
+    };
+    let project = match selected {
+        Ok(p) => p,
+        Err(e) => {
+            acceptance_block(&state, task.id, "workspace_unavailable", &e);
+            return task_error(TaskErrorCode::WorkspaceBusy, e);
+        }
+    };
     let guard = match WriterGuard::acquire(&state, owner, &project, &profile) {
         Ok(g) => g,
         Err(e) => {
@@ -798,13 +823,20 @@ fn acceptance_cycle(
                     kind: CriterionKind::Human,
                 }),
         );
+        let (validation, _copy_guard) = edition::validation_copy(
+            project, project_by_id(state,project.id).is_none_or(|p| p.root != project.root)
+        ).map_err(fail)?;
+        if validation.root != project.root &&
+            acceptance_workspace(&validation.root, &config).map_err(fail)?.fingerprint != after.fingerprint {
+            return Err(("workspace_changed".into(), "Validation copy differs from the submitted work.".into()));
+        }
         for criterion in criteria {
             if cancel.load(Ordering::Acquire) {
                 return Err(("cancelled".into(), "Validation cancelled".into()));
             }
             let evidence = run_acceptance_validator(
                 state,
-                project,
+                &validation,
                 &profile,
                 criterion,
                 &presets,
@@ -832,7 +864,8 @@ fn acceptance_cycle(
         }
         clear_attempt_group(state, owner).map_err(fail)?;
         let current = acceptance_workspace(&project.root, &config).map_err(fail)?;
-        if current.fingerprint != after.fingerprint {
+        if current.fingerprint != after.fingerprint || (validation.root != project.root &&
+            acceptance_workspace(&validation.root, &config).map_err(fail)?.fingerprint != after.fingerprint) {
             return Err(("workspace_changed".into(),"Workspace changed during validation; evidence is stale. Resolve it before revalidation.".into()));
         }
         if Instant::now() >= deadline {
@@ -1049,7 +1082,12 @@ fn run_acceptance_validator(
                 locked.validator_owners.insert(owner);
             }
             let remote = state.lock().unwrap().remote_runtime;
-            let sandbox = codex_app_server::execution_policy(profile, &project.root, remote).2;
+            let sandbox = if project_by_id(state, project.id).is_some_and(|p| p.root != project.root) {
+                serde_json::json!({"type":"workspaceWrite","writableRoots":[project.root],"networkAccess":false,
+                    "excludeSlashTmp":true,"excludeTmpdirEnvVar":true})
+            } else {
+                codex_app_server::execution_policy(profile, &project.root, remote).2
+            };
             let duration = Duration::from_secs(timeout.min(command.timeout_seconds))
                 .min(deadline.saturating_duration_since(Instant::now()));
             if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
@@ -1389,7 +1427,9 @@ fn release_request(
                 reviews.push(edition::board_review(state, task).map_err(|e| invalid(&e))?);
             }
             prepared.push(if accepting {
-                prepare_release_acceptance(task, &project)?
+                let workspace = edition::resolve_task(&state.lock().unwrap(), task.id, &project)
+                    .map_err(|e| invalid(&e))?;
+                prepare_release_acceptance(task, &workspace)?
             } else {
                 let mut next = task.clone();
                 next.touch();

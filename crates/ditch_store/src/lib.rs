@@ -39,11 +39,32 @@ pub struct DurableState {
     pub attention: Vec<RuntimeAttention>,
 }
 
+/// Runs once per batch in the same transaction as the tasks, audits and receipt.
+/// Implementations must use the supplied transaction and avoid re-entering the store.
+/// Returning an error aborts the entire batch.
+pub type TaskExtension = std::sync::Arc<
+    dyn Fn(&Transaction<'_>, &[(ditch_core::Task, ditch_core::TaskAudit)]) -> Result<(), StoreError>
+        + Send
+        + Sync,
+>;
+
 pub struct DitchStore {
     connection: Connection,
+    task_extension: Option<TaskExtension>,
 }
 
 impl DitchStore {
+    fn from_connection(connection: Connection) -> Self {
+        Self {
+            connection,
+            task_extension: None,
+        }
+    }
+
+    pub fn set_task_extension(&mut self, extension: Option<TaskExtension>) {
+        self.task_extension = extension;
+    }
+
     pub fn open(paths: &AppPaths) -> Result<Self, StoreError> {
         let connection = Connection::open(&paths.database_path)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -77,7 +98,7 @@ impl DitchStore {
             [],
         )?;
         connection.pragma_update(None, "user_version", 3)?;
-        let mut store = Self { connection };
+        let mut store = Self::from_connection(connection);
         store.initialize_ollama()?;
         store.initialize_tool_integrations()?;
         store.initialize_tasks()?;
